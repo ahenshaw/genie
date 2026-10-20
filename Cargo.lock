@@ -2598,9 +2598,9 @@ dependencies = [
 
 [[package]]
 name = "nodez"
-version = "0.6.0"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "155e08941e747a24d28da8b6241d4fd805d35ff95b8e71e68fc00d32a352c6e2"
+checksum = "7d8e2f4c7fdd48fa1522686f23a6156e8171ff317de8a2b19f8aaecd7619531f"
 dependencies = [
  "egui",
  "serde",
