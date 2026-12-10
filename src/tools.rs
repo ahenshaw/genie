@@ -69,7 +69,7 @@ impl ToolsUi {
     /// The duplicate finder, for pairs with one person from `new` and one
     /// already in the tree. False, and nothing opens, if there are none.
     pub fn open_people_across(&mut self, doc: &Document, dismissed: &HashSet<String>, new: &HashSet<String>) -> bool {
-        let list: Vec<_> = dedup::find_duplicate_people(doc, dismissed).into_iter().filter(|c| new.contains(&c.a) != new.contains(&c.b)).collect();
+        let list = dedup::find_duplicates_across(doc, dismissed, new);
         if list.is_empty() {
             return false;
         }

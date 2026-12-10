@@ -258,6 +258,48 @@ pub fn find_duplicate_people(doc: &Document, dismissed: &HashSet<String>) -> Vec
     out
 }
 
+/// Like [`find_duplicate_people`], for a tree just added to: pairs of one
+/// person from `new` and one from before. Surnames needn't sound alike, as
+/// a woman may be under her married name in one file and her maiden name in
+/// the other ("Karen Casey /Henshaw/" and "Karen Elaine /Casey/").
+pub fn find_duplicates_across(doc: &Document, dismissed: &HashSet<String>, new: &HashSet<String>) -> Vec<Candidate> {
+    let people: Vec<_> = doc.people().iter().filter(|p| !p.given.trim().is_empty()).collect();
+    let (added, before): (Vec<_>, Vec<_>) = people.into_iter().partition(|p| new.contains(&p.xref));
+    let before: Vec<_> = before.into_iter().map(|p| (p, features(doc, &p.xref))).collect();
+    let mut out = Vec::new();
+    for a in &added {
+        let fa = features(doc, &a.xref);
+        for (b, fb) in &before {
+            if dismissed.contains(&pair_key(&a.xref, &b.xref)) {
+                continue;
+            }
+            let alike = soundex(&a.surname) == soundex(&b.surname);
+            let maiden = |x: &crate::model::PersonSummary, y: &crate::model::PersonSummary| {
+                let s = y.surname.trim().to_lowercase();
+                !s.is_empty() && words(&x.given).contains(&s)
+            };
+            let renamed = maiden(a, b) || maiden(b, a);
+            let same_year_women = a.sex == Sex::Female && b.sex == Sex::Female && a.birth_year.is_some() && a.birth_year == b.birth_year;
+            if !(alike || renamed || same_year_women) {
+                continue;
+            }
+            if let Some(mut c) = score(doc, &fa, fb) {
+                if renamed {
+                    // A maiden name kept as a middle name is good evidence.
+                    let (x, y) = if maiden(a, b) { (a, b) } else { (b, a) };
+                    c.score = (c.score + 20).min(100);
+                    c.reasons.push(format!("{} as a middle name for {}", title_case(&y.surname.to_lowercase()), x.display));
+                } else if !alike {
+                    c.reasons.push(format!("surnames {} and {}", title_case(&a.surname.to_lowercase()), title_case(&b.surname.to_lowercase())));
+                }
+                out.push(c);
+            }
+        }
+    }
+    out.sort_by(|x, y| y.score.cmp(&x.score).then_with(|| x.a.cmp(&y.a)));
+    out
+}
+
 pub fn pair_key(a: &str, b: &str) -> String {
     if a < b { format!("{a}|{b}") } else { format!("{b}|{a}") }
 }
@@ -621,6 +663,20 @@ mod tests {
         let r = doc.record("I1").unwrap();
         let births: Vec<&str> = r.children_with("BIRT").map(|b| b.child_value("DATE")).collect();
         assert_eq!(births, ["ABT 1842", "14 MAR 1842"]);
+    }
+
+    #[test]
+    fn across_files_a_married_name_still_matches() {
+        let ged = "0 HEAD\n0 @I1@ INDI\n1 NAME Karen Elaine /Casey/\n1 SEX F\n1 BIRT\n2 DATE 6 APR 1961\n2 PLAC Aiken, South Carolina\n0 @I2@ INDI\n1 NAME Karen /Smith/\n1 SEX F\n1 BIRT\n2 DATE 1970\n0 TRLR\n";
+        let (mut doc, _) = Document::from_bytes(ged.as_bytes());
+        let added = doc.add_from_bytes(b"0 @I1@ INDI\n1 NAME Karen Casey /Henshaw/\n1 SEX F\n1 BIRT\n2 DATE 6 Apr 1961\n2 PLAC Aiken, South Carolina\n");
+        let new: HashSet<String> = added.people.into_iter().collect();
+        let found = find_duplicates_across(&doc, &HashSet::new(), &new);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!([found[0].a.as_str(), found[0].b.as_str()].contains(&"I1"));
+        assert!(found[0].likely());
+        // The finder that compares within the tree never pairs them.
+        assert!(find_duplicate_people(&doc, &HashSet::new()).is_empty());
     }
 
     #[test]
