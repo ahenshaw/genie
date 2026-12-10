@@ -6,6 +6,7 @@
 pub mod bundle;
 pub mod dedup;
 pub mod gedcom;
+pub mod import;
 pub mod kinship;
 pub mod media;
 pub mod model;

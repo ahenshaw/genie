@@ -13,12 +13,20 @@ pub struct Item {
 }
 
 /// Newest first.
-pub const NEWS: &[Item] = &[Item {
+pub const NEWS: &[Item] = &[
+    Item {
+        id: 2,
+        date: "10 December 2026",
+        title: "Add another family's GEDCOM file to your tree",
+        body: "In the desktop app, Tools → Add people from a GEDCOM file… brings everyone in another file into the tree you have open, beside the people already there; nothing is replaced. Genie then lists anyone who seems to be in both, such as a spouse, so you can merge them and join the two families. Undo takes the whole addition back out.",
+    },
+    Item {
     id: 1,
     date: "9 October 2026",
     title: "You can now record a divorce",
     body: "Edit a person, and in Marriages turn on Divorced next to the spouse's name. Add the date and place if you know them, or leave them blank. It shows on the timeline once saved.",
-}];
+    },
+];
 
 /// The newest entry's id: what dismissing the banner marks as seen.
 pub fn latest() -> u32 {

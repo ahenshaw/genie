@@ -66,6 +66,17 @@ impl ToolsUi {
         });
     }
 
+    /// The duplicate finder, for pairs with one person from `new` and one
+    /// already in the tree. False, and nothing opens, if there are none.
+    pub fn open_people_across(&mut self, doc: &Document, dismissed: &HashSet<String>, new: &HashSet<String>) -> bool {
+        let list: Vec<_> = dedup::find_duplicate_people(doc, dismissed).into_iter().filter(|c| new.contains(&c.a) != new.contains(&c.b)).collect();
+        if list.is_empty() {
+            return false;
+        }
+        self.people = Some(PeopleDupes { open: true, list, selected: 0, swapped: false, choices: MergeChoices::default() });
+        true
+    }
+
     pub fn open_sources(&mut self, doc: &Document) {
         self.sources = Some(SourceDupes { open: true, groups: dedup::find_duplicate_sources(doc) });
     }

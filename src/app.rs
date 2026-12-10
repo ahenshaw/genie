@@ -67,6 +67,8 @@ pub enum Action {
     FindMissingMedia,
     FindDuplicatePeople,
     FindDuplicateSources,
+    /// Add the people in another GEDCOM file to this tree.
+    AddFromGedcom,
     WikiTreePhotos,
     /// A merge removed a person; move the selection to who they became.
     MergedPerson { kept: String, removed: String },
@@ -117,6 +119,7 @@ impl Action {
                 | Action::FindMissingMedia
                 | Action::FindDuplicatePeople
                 | Action::FindDuplicateSources
+                | Action::AddFromGedcom
                 | Action::WikiTreePhotos
                 | Action::Undo
                 | Action::Redo
@@ -600,6 +603,55 @@ impl GenieApp {
         Toast::new(format!("Added {n} document{}{to}", if n == 1 { "" } else { "s" })).tone(BadgeTone::Ok).show(ctx);
         if let [one] = created.as_slice() {
             self.media_ui.edit(doc, one);
+        }
+    }
+
+    /// Adds another GEDCOM file's people beside this tree's, then offers the
+    /// people who may be in both, so the two families can be joined.
+    fn add_from_gedcom(&mut self, ctx: &egui::Context) {
+        let Some(doc) = self.doc.as_mut() else { return };
+        let dir = doc.path.as_deref().and_then(|p| p.parent()).map(Path::to_path_buf);
+        let Some(path) = platform::pick_file(Some("Add the people in this GEDCOM file")) else { return };
+        if is_bundle(&path) || !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("ged")) {
+            Toast::new("Choose a .ged file").tone(BadgeTone::Warning).show(ctx);
+            return;
+        }
+        let bytes = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(e) => {
+                Toast::new("Couldn't read the file").tone(BadgeTone::Danger).description(format!("{}: {e}", path.display())).show(ctx);
+                return;
+            }
+        };
+        let (mut other, warnings) = model::Document::from_bytes(&bytes);
+        // Its documents' paths are relative to its own folder.
+        if let (Some(from), Some(to)) = (path.parent(), dir.as_deref()) {
+            other.rebase_media(from, to);
+        }
+        let added = doc.add_from(&other);
+        if added.people.is_empty() {
+            Toast::new("No people in that file").tone(BadgeTone::Warning).show(ctx);
+            return;
+        }
+        let n = added.people.len();
+        let mut detail = format!("{} famil{}, {} source{}", added.families, if added.families == 1 { "y" } else { "ies" }, added.sources, if added.sources == 1 { "" } else { "s" });
+        if added.media > 0 {
+            detail.push_str(&format!(", {} document{}", added.media, if added.media == 1 { "" } else { "s" }));
+        }
+        if !warnings.is_empty() {
+            detail.push_str(&format!(". {} line{} couldn't be read", warnings.len(), if warnings.len() == 1 { "" } else { "s" }));
+        }
+        detail.push_str(". Undo (Ctrl+Z) takes them all out again.");
+        Toast::new(format!("Added {n} {} from {}", if n == 1 { "person" } else { "people" }, file_label(&path))).tone(BadgeTone::Ok).description(detail).show(ctx);
+
+        // Whoever is in both files (a spouse, say) joins the two trees once merged.
+        let key = doc.path.as_deref().map(path_key).unwrap_or_default();
+        let dismissed = self.not_dupes.get(&key).cloned().unwrap_or_default();
+        let new: HashSet<String> = added.people.into_iter().collect();
+        if !self.tools.open_people_across(doc, &dismissed, &new) {
+            Toast::new("Nobody in it matches someone already here")
+                .description("Connect the two families by hand: add the link on a person's profile, or in the Graph section.")
+                .show(ctx);
         }
     }
 
@@ -1241,6 +1293,7 @@ impl GenieApp {
                 }
                 Action::FindMissingMedia if platform::WEB => platform::desktop_only(ctx, "Finding media files"),
                 Action::WikiTreePhotos if platform::WEB => platform::desktop_only(ctx, "Getting photos from WikiTree"),
+                Action::AddFromGedcom if platform::WEB => platform::desktop_only(ctx, "Adding people from a GEDCOM file"),
                 // The browser edits the tree the server was started with.
                 Action::New | Action::Sample | Action::Close | Action::SaveAs | Action::Open(Some(_)) if platform::WEB => {}
                 Action::PickMedia(person) => {
@@ -1321,6 +1374,7 @@ impl GenieApp {
                         self.tools.open_people(doc, &dismissed);
                     }
                 }
+                Action::AddFromGedcom => self.add_from_gedcom(ctx),
                 Action::WikiTreePhotos => {
                     if let Some(doc) = &self.doc {
                         self.tools.open_wikitree(doc);
@@ -1618,6 +1672,12 @@ impl GenieApp {
                 }
                 if ui.add(MenuItem::new("Find duplicate sources…").enabled(has_doc)).clicked() {
                     acts.push(Action::FindDuplicateSources);
+                }
+                if !platform::WEB {
+                    let item = MenuItem::new("Add people from a GEDCOM file…").icon(glyphs::PLUS.to_string()).enabled(has_doc);
+                    if ui.add(item).on_hover_text("Bring another family's tree into this one, beside the people already here").clicked() {
+                        acts.push(Action::AddFromGedcom);
+                    }
                 }
                 if let Some((remote::Role::Admin, _)) = connected {
                     ui.separator();
