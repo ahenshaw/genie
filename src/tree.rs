@@ -126,8 +126,12 @@ enum StubEvent {
 struct Step {
     to: String,
     from: String,
-    /// The arrow that made it; its opposite retraces it.
+    /// The arrow that made it; its opposite retraces it. Zero for a
+    /// sibling chosen from the list, which no arrow takes back: the keys
+    /// beside them are for their partners.
     dir: Vec2,
+    /// The chart it was made in; in another the keys mean other things.
+    mode: usize,
     /// Used once, on arriving.
     at: Option<Vec2>,
 }
@@ -270,8 +274,9 @@ impl TreeView {
                         _ => canvas.descendants(&mut child, gens),
                     };
                     self.boxes = std::mem::take(&mut canvas.boxes);
-                    // The siblings box, left of the centre person's row.
-                    let stub = stub_rect(&self.boxes, root).filter(|_| !doc.siblings(root).is_empty());
+                    // The siblings box: left of the centre person's row, or
+                    // above them in the sideways Ancestors chart.
+                    let stub = stub_rect(&self.boxes, root, self.mode == MODE_ANCESTORS).filter(|_| !doc.siblings(root).is_empty());
                     let mut bounds = bounds;
                     if let Some(stub) = stub {
                         let count = doc.siblings(root).len();
@@ -281,7 +286,7 @@ impl TreeView {
                         if fitting {
                             faded.set_invisible();
                         }
-                        match canvas.siblings_stub(&mut faded, stub, count, self.siblings.as_ref()) {
+                        match canvas.siblings_stub(&mut faded, stub, count, self.siblings.as_ref(), self.mode == MODE_ANCESTORS) {
                             StubEvent::None => {}
                             StubEvent::Toggle => {
                                 self.siblings = match self.siblings.take() {
@@ -293,7 +298,7 @@ impl TreeView {
                                 if let Some(l) = self.siblings.take() {
                                     // A sibling takes this person's place, so their own siblings box is where this one is.
                                     let at = self.boxes.iter().find(|(x, _)| x == root).map(|(_, r)| self.pan + r.center().to_vec2() * self.zoom);
-                                    self.stepped = Some(Step { to: l.rows[i].clone(), from: root.to_string(), dir: vec2(-1.0, 0.0), at });
+                                    self.stepped = Some(Step { to: l.rows[i].clone(), from: root.to_string(), dir: Vec2::ZERO, mode: self.mode, at });
                                     canvas.actions.push(Action::Select(l.rows[i].clone()));
                                 }
                             }
@@ -390,10 +395,9 @@ impl TreeView {
         self.shown = places;
     }
 
-    /// Arrow keys move the centre person to the nearest box that way on
-    /// screen: a parent above, a child below, a partner beside (in the
-    /// sideways Ancestors chart, parents are to the right). The way back
-    /// is always the opposite key.
+    /// Arrow keys walk the family (see [`step_target`]), making each
+    /// person the centre person. The opposite key retraces an arrow's
+    /// step, in the same chart.
     fn arrow_keys(&mut self, ui: &Ui, rect: Rect, doc: &Document, root: &str, actions: &mut Vec<Action>) {
         // Not while typing, nor with modifiers (Alt+arrows go back and forward).
         if ui.memory(|m| m.focused().is_some()) {
@@ -401,9 +405,13 @@ impl TreeView {
         }
         if let Some(list) = self.siblings.as_mut() {
             use egui::{Key, Modifiers};
+            // Opened by ←, ← again goes and → closes; in the sideways
+            // chart, opened by ↑, Enter goes and ← → close.
+            let sideways = self.mode == MODE_ANCESTORS;
             let (up, down, go, close) = ui.input_mut(|i| {
                 let mut k = |key| i.consume_key(Modifiers::NONE, key);
-                (k(Key::ArrowUp), k(Key::ArrowDown), k(Key::ArrowLeft) | k(Key::Enter), k(Key::ArrowRight) | k(Key::Escape))
+                let (left, right) = (k(Key::ArrowLeft), k(Key::ArrowRight));
+                (k(Key::ArrowUp), k(Key::ArrowDown), k(Key::Enter) | (left && !sideways), k(Key::Escape) | right | (left && sideways))
             });
             if up {
                 list.highlight = list.highlight.saturating_sub(1);
@@ -416,7 +424,7 @@ impl TreeView {
                 if to != root {
                     // A sibling takes this person's place, so their own siblings box is where this one is.
                     let at = self.boxes.iter().find(|(x, _)| x == root).map(|(_, r)| self.pan + r.center().to_vec2() * self.zoom);
-                    self.stepped = Some(Step { to: to.clone(), from: root.to_string(), dir: vec2(-1.0, 0.0), at });
+                    self.stepped = Some(Step { to: to.clone(), from: root.to_string(), dir: Vec2::ZERO, mode: self.mode, at });
                     actions.push(Action::Select(to));
                 }
                 self.siblings = None;
@@ -430,7 +438,7 @@ impl TreeView {
                 .map(|(_, d)| d)
         });
         let Some(dir) = dir else { return };
-        let arrival = self.stepped.as_ref().filter(|s| s.to == root);
+        let arrival = self.stepped.as_ref().filter(|s| s.to == root && s.mode == self.mode);
         let came_from = arrival.map(|s| s.from.clone());
         // The opposite of the last step goes back, even to someone this
         // chart doesn't show (children, in the Ancestors chart).
@@ -438,11 +446,11 @@ impl TreeView {
             let here = self.boxes.iter().find(|(x, _)| x == root).map(|(_, r)| self.pan + r.center().to_vec2() * self.zoom);
             let there = self.boxes.iter().find(|(x, _)| *x == back).map(|(_, r)| self.pan + r.center().to_vec2() * self.zoom);
             let at = there.or(here).filter(|p| rect.shrink(20.0).contains(rect.min + *p)).unwrap_or(rect.size() / 2.0);
-            self.stepped = Some(Step { to: back.clone(), from: root.to_string(), dir, at: Some(at) });
+            self.stepped = Some(Step { to: back.clone(), from: root.to_string(), dir, mode: self.mode, at: Some(at) });
             actions.push(Action::Select(back));
             return;
         }
-        let Some(to) = step_target(doc, &self.boxes, root, dir, self.mode == MODE_ANCESTORS) else { return };
+        let Some(to) = step_target(doc, &self.boxes, root, dir, self.mode == MODE_ANCESTORS, came_from.as_deref()) else { return };
         if to == STUB {
             // Onto the siblings box: open the list, on the person we came from if they're in it.
             self.siblings = SiblingList::new(doc, root, came_from.as_deref());
@@ -452,7 +460,7 @@ impl TreeView {
         // this person's if the chart didn't show them.
         let screen = |x: &str| self.boxes.iter().find(|(b, _)| b == x).map(|(_, r)| self.pan + r.center().to_vec2() * self.zoom);
         let at = screen(&to).or_else(|| screen(root)).filter(|p| rect.shrink(20.0).contains(rect.min + *p)).unwrap_or(rect.size() / 2.0);
-        self.stepped = Some(Step { to: to.clone(), from: root.to_string(), dir, at: Some(at) });
+        self.stepped = Some(Step { to: to.clone(), from: root.to_string(), dir, mode: self.mode, at: Some(at) });
         actions.push(Action::Select(to));
     }
 
@@ -610,8 +618,10 @@ impl Canvas<'_> {
         person_context_menu(&resp, self.doc, xref, None, self.actions);
     }
 
-    /// The siblings box, and the list of siblings when it's open.
-    fn siblings_stub(&mut self, ui: &mut Ui, world: Rect, count: usize, list: Option<&SiblingList>) -> StubEvent {
+    /// The siblings box, and the list of siblings when it's open. In the
+    /// sideways chart the box is above the centre person, and the list
+    /// opens upward, off them.
+    fn siblings_stub(&mut self, ui: &mut Ui, world: Rect, count: usize, list: Option<&SiblingList>, sideways: bool) -> StubEvent {
         let p = Theme::current(ui.ctx()).palette;
         let rect = self.rect(world);
         let mut event = StubEvent::None;
@@ -627,7 +637,7 @@ impl Canvas<'_> {
                 let label = format!("{count} sibling{}", if count == 1 { "" } else { "s" });
                 ui.painter().text(rect.center(), Align2::CENTER_CENTER, label, self.font(13.0), color);
             }
-            let tip = "Brothers and sisters: click, or press ← to choose one";
+            let tip = if sideways { "Brothers and sisters: click, or press ↑ to choose one" } else { "Brothers and sisters: click, or press ← to choose one" };
             if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip).clicked() {
                 event = StubEvent::Toggle;
             }
@@ -635,14 +645,14 @@ impl Canvas<'_> {
         let Some(list) = list else { return event };
         // The list doesn't zoom: it hangs below the box at reading size.
         let n = list.rows.len();
-        let top = self.list_row(world, n, 0) - vec2(0.0, ROW_H / 2.0);
+        let top = self.list_row(world, n, 0, sideways) - vec2(0.0, ROW_H / 2.0);
         let frame = Rect::from_min_size(pos2(top.x - LIST_W / 2.0, top.y), vec2(LIST_W, ROW_H * list.rows.len() as f32)).expand(4.0);
         let painter = ui.painter();
         painter.rect_filled(frame.translate(vec2(0.0, 3.0)), CornerRadius::same(10), Color32::from_black_alpha(if p.is_dark { 70 } else { 24 }));
         painter.rect(frame, CornerRadius::same(10), p.card, Stroke::new(1.0, p.border), StrokeKind::Inside);
         for (i, x) in list.rows.iter().enumerate() {
             let Some(person) = self.doc.person(x) else { continue };
-            let row = Rect::from_center_size(self.list_row(world, n, i), vec2(LIST_W, ROW_H));
+            let row = Rect::from_center_size(self.list_row(world, n, i, sideways), vec2(LIST_W, ROW_H));
             let me = *x == list.root;
             let resp = ui.interact(row, ui.id().with(("sibling_row", i)), if me { Sense::hover() } else { Sense::click() });
             if i == list.highlight || (resp.hovered() && !me) {
@@ -664,14 +674,17 @@ impl Canvas<'_> {
     }
 
     /// Where row `i` of the open sibling list (of `n` rows) is centred on
-    /// screen: under the box, or over it if there's no room, and kept
-    /// inside the canvas.
-    fn list_row(&self, stub: Rect, n: usize, i: usize) -> Pos2 {
+    /// screen: under the box (over it if `upward`), or the other way if
+    /// there's no room, and kept inside the canvas.
+    fn list_row(&self, stub: Rect, n: usize, i: usize, upward: bool) -> Pos2 {
         let s = self.rect(stub);
         let h = ROW_H * n as f32;
         let x = s.center().x.clamp(self.clip.left() + LIST_W / 2.0 + 8.0, (self.clip.right() - LIST_W / 2.0 - 8.0).max(self.clip.left() + LIST_W / 2.0 + 8.0));
         let below = s.bottom() + 8.0;
-        let top = if below + h > self.clip.bottom() - 8.0 && s.top() - 8.0 - h > self.clip.top() { s.top() - 8.0 - h } else { below };
+        let above = s.top() - 8.0 - h;
+        let fits_below = below + h <= self.clip.bottom() - 8.0;
+        let fits_above = above >= self.clip.top() + 8.0;
+        let top = if upward { if fits_above || !fits_below { above.max(self.clip.top() + 8.0) } else { below } } else if fits_below || !fits_above { below } else { above };
         pos2(x, top + ROW_H * (i as f32 + 0.5))
     }
 
@@ -1073,30 +1086,34 @@ impl Canvas<'_> {
 /// goes, beside the person's box `me`. The first partner is on the left
 /// when the unit says so; the rest follow on the right.
 /// Where the siblings box goes: left of whatever is left-most in the
-/// centre person's row (a partner may be on that side).
-fn stub_rect(boxes: &[(String, Rect)], root: &str) -> Option<Rect> {
+/// centre person's row (a partner may be on that side), or, in the
+/// sideways Ancestors chart, where ← and → are for children and parents,
+/// above the centre person.
+fn stub_rect(boxes: &[(String, Rect)], root: &str, sideways: bool) -> Option<Rect> {
     let me = boxes.iter().find(|(x, _)| x == root)?.1;
+    if sideways {
+        return Some(Rect::from_center_size(pos2(me.center().x, me.top() - COUPLE_GAP - STUB_H / 2.0), vec2(STUB_W, STUB_H)));
+    }
     let left = boxes.iter().map(|(_, r)| r).filter(|r| (r.center().y - me.center().y).abs() < 1.0 && r.max.x <= me.max.x).map(|r| r.left()).fold(me.left(), f32::min);
     Some(Rect::from_center_size(pos2(left - COUPLE_GAP - STUB_W / 2.0, me.center().y), vec2(STUB_W, STUB_H)))
 }
 
 /// Who an arrow key goes to from `root` (or [`STUB`], the siblings box).
-/// By family, not by what happens to sit that way on screen: up is the
-/// father (else the mother); down a child, the nearest shown or else the
-/// eldest; across a partner on that side, or the siblings box on the left.
-/// The sideways Ancestors chart puts parents to the right, father above
-/// mother, and shows no children: there right and up are the father and
-/// down the mother.
-fn step_target(doc: &Document, boxes: &[(String, Rect)], root: &str, dir: Vec2, ancestors_chart: bool) -> Option<String> {
-    let father_first = || doc.father(root).or_else(|| doc.mother(root));
-    if dir.y < 0.0 || (ancestors_chart && dir.x > 0.0) {
-        return father_first();
+/// By family, not by what happens to sit that way on screen. Down the
+/// page (Descendants, Both): ↑ is the father (else the mother); ↓ a
+/// child, the nearest shown or else the eldest; ← → a partner on that
+/// side, or the siblings box on the left. The sideways Ancestors chart
+/// turns that a quarter: → is the father, ← a child, ↓ a partner and ↑
+/// the siblings box above. There ↓ goes to the other parent of the child
+/// we came from, or else on past the partner we came from.
+fn step_target(doc: &Document, boxes: &[(String, Rect)], root: &str, dir: Vec2, sideways: bool, came_from: Option<&str>) -> Option<String> {
+    let (parent, child) = if sideways { (dir.x > 0.0, dir.x < 0.0) } else { (dir.y < 0.0, dir.y > 0.0) };
+    if parent {
+        return doc.father(root).or_else(|| doc.mother(root));
     }
-    if dir.y > 0.0 {
-        if ancestors_chart {
-            return doc.mother(root).or_else(|| doc.father(root));
-        }
-        let children: HashSet<String> = doc.spouse_families(root).iter().flat_map(|f| doc.children(f)).collect();
+    let families = doc.spouse_families(root);
+    if child {
+        let children: HashSet<String> = families.iter().flat_map(|f| doc.children(f)).collect();
         let shown = nearest(boxes, root, dir, &children).map(|(x, _)| x);
         return shown.or_else(|| {
             let mut kids: Vec<String> = children.into_iter().collect();
@@ -1104,7 +1121,19 @@ fn step_target(doc: &Document, boxes: &[(String, Rect)], root: &str, dir: Vec2, 
             kids.into_iter().next()
         });
     }
-    let mut across: HashSet<String> = doc.spouse_families(root).iter().filter_map(|f| doc.spouse_in(f, root)).collect();
+    if sideways {
+        // The chart shows no partners: ↓ one of them, ↑ the siblings box.
+        return if dir.y > 0.0 {
+            let partners: Vec<(String, &String)> = families.iter().filter_map(|f| Some((doc.spouse_in(f, root)?, f))).collect();
+            let theirs = partners.iter().find(|(_, f)| came_from.is_some_and(|c| doc.children(f).iter().any(|k| k == c)));
+            let at = partners.iter().position(|(x, _)| Some(x.as_str()) == came_from);
+            let next = at.map_or(partners.first(), |i| partners.get((i + 1) % partners.len()).filter(|_| partners.len() > 1));
+            theirs.or(next).map(|(x, _)| x.clone())
+        } else {
+            boxes.iter().any(|(x, _)| x == STUB).then(|| STUB.to_string())
+        };
+    }
+    let mut across: HashSet<String> = families.iter().filter_map(|f| doc.spouse_in(f, root)).collect();
     across.insert(STUB.to_string());
     nearest(boxes, root, dir, &across).map(|(x, _)| x)
 }
@@ -1241,10 +1270,10 @@ mod tests {
         let (doc, _) = Document::from_bytes(FAMILY.as_bytes());
         // A distant ancestor exactly above, the parents well off to the side.
         let boxes = [at("I1", 0.0, 0.0), at("I8", 0.0, -400.0), at("I2", -300.0, -136.0), at("I3", 300.0, -136.0)];
-        assert_eq!(step_target(&doc, &boxes, "I1", UP, false).as_deref(), Some("I2"));
-        assert_eq!(step_target(&doc, &[], "I1", UP, true).as_deref(), Some("I2"));
+        assert_eq!(step_target(&doc, &boxes, "I1", UP, false, None).as_deref(), Some("I2"));
+        assert_eq!(step_target(&doc, &[], "I1", RIGHT, true, None).as_deref(), Some("I2"));
         // Without a father, the mother.
-        assert_eq!(step_target(&doc, &[], "I4", UP, false), None);
+        assert_eq!(step_target(&doc, &[], "I4", UP, false, None), None);
     }
 
     #[test]
@@ -1252,38 +1281,60 @@ mod tests {
         let (doc, _) = Document::from_bytes(FAMILY.as_bytes());
         // Young's husband sits right below; the children are off to the sides.
         let boxes = [at("I1", 0.0, 0.0), at("I7", 0.0, 136.0), at("I5", -300.0, 136.0), at("I6", 250.0, 136.0)];
-        assert_eq!(step_target(&doc, &boxes, "I1", DOWN, false).as_deref(), Some("I6"));
+        assert_eq!(step_target(&doc, &boxes, "I1", DOWN, false, None).as_deref(), Some("I6"));
         // None shown: the eldest.
-        assert_eq!(step_target(&doc, &[], "I1", DOWN, false).as_deref(), Some("I5"));
+        assert_eq!(step_target(&doc, &[], "I1", DOWN, false, None).as_deref(), Some("I5"));
     }
 
     #[test]
     fn across_is_a_partner_or_the_siblings_box() {
         let (doc, _) = Document::from_bytes(FAMILY.as_bytes());
         let mut boxes = vec![at("I1", 0.0, 0.0), at("I4", 244.0, 0.0), at("I5", -244.0, 136.0)];
-        assert_eq!(step_target(&doc, &boxes, "I1", RIGHT, false).as_deref(), Some("I4"));
+        assert_eq!(step_target(&doc, &boxes, "I1", RIGHT, false, None).as_deref(), Some("I4"));
         // Nothing on the left but a child below: no move.
-        assert_eq!(step_target(&doc, &boxes, "I1", LEFT, false), None);
-        boxes.push((STUB.to_string(), stub_rect(&boxes, "I1").unwrap()));
-        assert_eq!(step_target(&doc, &boxes, "I1", LEFT, false).as_deref(), Some(STUB));
+        assert_eq!(step_target(&doc, &boxes, "I1", LEFT, false, None), None);
+        boxes.push((STUB.to_string(), stub_rect(&boxes, "I1", false).unwrap()));
+        assert_eq!(step_target(&doc, &boxes, "I1", LEFT, false, None).as_deref(), Some(STUB));
     }
 
     #[test]
-    fn the_ancestors_chart_fans_parents_to_the_right() {
+    fn the_ancestors_chart_turns_the_keys_a_quarter() {
         let (doc, _) = Document::from_bytes(FAMILY.as_bytes());
-        assert_eq!(step_target(&doc, &[], "I1", RIGHT, true).as_deref(), Some("I2"));
-        assert_eq!(step_target(&doc, &[], "I1", DOWN, true).as_deref(), Some("I3"));
+        // → parents, ← children, and nothing else either way.
+        assert_eq!(step_target(&doc, &[], "I1", RIGHT, true, None).as_deref(), Some("I2"));
+        assert_eq!(step_target(&doc, &[], "I1", LEFT, true, None).as_deref(), Some("I5"));
+        assert_eq!(step_target(&doc, &[], "I4", RIGHT, true, None), None);
+        // ↓ a partner; ↑ the siblings box above, when there is one.
+        assert_eq!(step_target(&doc, &[], "I1", DOWN, true, None).as_deref(), Some("I4"));
+        let mut boxes = vec![at("I1", 0.0, 0.0)];
+        assert_eq!(step_target(&doc, &boxes, "I1", UP, true, None), None);
+        let stub = stub_rect(&boxes, "I1", true).unwrap();
+        assert!(stub.bottom() < boxes[0].1.top());
+        boxes.push((STUB.to_string(), stub));
+        assert_eq!(step_target(&doc, &boxes, "I1", UP, true, None).as_deref(), Some(STUB));
+    }
+
+    #[test]
+    fn sideways_down_finds_the_other_parent_then_the_next_partner() {
+        // Dad (I1) had Ann (I2) with Joan (I3), then Bob (I4) with Kay (I5).
+        let ged = "0 HEAD\n0 @I1@ INDI\n1 NAME Dad /X/\n1 FAMS @F1@\n1 FAMS @F2@\n0 @I2@ INDI\n1 NAME Ann /X/\n1 FAMC @F1@\n0 @I3@ INDI\n1 NAME Joan /Y/\n1 FAMS @F1@\n0 @I4@ INDI\n1 NAME Bob /X/\n1 FAMC @F2@\n0 @I5@ INDI\n1 NAME Kay /Z/\n1 FAMS @F2@\n0 @F1@ FAM\n1 HUSB @I1@\n1 WIFE @I3@\n1 CHIL @I2@\n0 @F2@ FAM\n1 HUSB @I1@\n1 WIFE @I5@\n1 CHIL @I4@\n0 TRLR\n";
+        let (doc, _) = Document::from_bytes(ged.as_bytes());
+        let down = |from: Option<&str>| step_target(&doc, &[], "I1", DOWN, true, from);
+        assert_eq!(down(None).as_deref(), Some("I3"));
+        assert_eq!(down(Some("I4")).as_deref(), Some("I5"));
+        assert_eq!(down(Some("I3")).as_deref(), Some("I5"));
+        assert_eq!(down(Some("I5")).as_deref(), Some("I3"));
     }
 
     #[test]
     fn the_siblings_box_sits_left_of_the_row() {
         let mut boxes = vec![at("me", 0.0, 0.0), at("wife", 244.0, 0.0), at("kid", 0.0, 136.0)];
-        let stub = stub_rect(&boxes, "me").unwrap();
+        let stub = stub_rect(&boxes, "me", false).unwrap();
         assert!(stub.right() < boxes[0].1.left());
         assert_eq!(stub.center().y, 0.0);
         // With a partner on the left too, it goes beyond them.
         boxes.push(at("first wife", -244.0, 0.0));
-        let stub = stub_rect(&boxes, "me").unwrap();
+        let stub = stub_rect(&boxes, "me", false).unwrap();
         assert!(stub.right() < boxes[3].1.left());
     }
 
