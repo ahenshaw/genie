@@ -18,7 +18,7 @@ pub const NEWS: &[Item] = &[
         id: 3,
         date: "10 December 2026",
         title: "Walk the tree with the arrow keys",
-        body: "In the Tree section, the arrow keys move to the next person that way: up to a parent, down to a child, sideways to a partner (in the Ancestors chart, parents are to the right). Each step makes them the centre person, and the opposite key takes you back.",
+        body: "In the Tree section, the arrow keys move to the next person that way: up to a parent, down to a child, sideways to a partner (in the Ancestors chart, parents are to the right). Each step makes them the centre person, and the opposite key takes you back. Brothers and sisters are in the \"siblings\" box to the left: press ← to open it, ↑ ↓ to choose, and ← again to go. Everyone glides to their new place, so you can follow where you've moved.",
     },
     Item {
         id: 2,

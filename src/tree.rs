@@ -4,7 +4,7 @@
 //! real on-screen size (fonts are sized `size × zoom`) rather than drawn at
 //! 1:1 and scaled as a bitmap layer, so text stays crisp at every zoom.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use egui::epaint::CubicBezierShape;
@@ -46,6 +46,16 @@ const ZOOM_MIN: f32 = 0.08;
 const ZOOM_MAX: f32 = 1.75;
 /// Below this zoom only box outlines are drawn; text would be illegible.
 const DETAIL_ZOOM: f32 = 0.35;
+/// The "siblings" box beside the centre person; it stands in for them in
+/// the arrow keys' list of boxes.
+const STUB: &str = "\u{1}siblings";
+const STUB_W: f32 = 150.0;
+const STUB_H: f32 = 44.0;
+/// The open sibling list's rows, in screen points (it doesn't zoom).
+const ROW_H: f32 = 40.0;
+const LIST_W: f32 = 260.0;
+/// How long boxes take to glide to their new places, in seconds.
+const GLIDE: f64 = 0.35;
 
 pub struct TreeView {
     mode: usize,
@@ -61,18 +71,70 @@ pub struct TreeView {
     /// After an arrow key: who it moved to, from whom, and where on the
     /// canvas their box was, so the new tree is drawn with them there.
     stepped: Option<Step>,
+    /// The centre person's siblings, opened from the siblings box.
+    siblings: Option<SiblingList>,
+    /// Where each person's box was on screen last frame (canvas-relative),
+    /// as shown, so the next layout can glide from there.
+    shown: HashMap<String, Vec2>,
+    glide: Option<Glide>,
+}
+
+/// Boxes moving from the old layout to a new one.
+struct Glide {
+    start: f64,
+    /// Each person's starting offset from their new place, on screen.
+    from: HashMap<String, Vec2>,
+}
+
+struct SiblingList {
+    root: String,
+    /// Everyone in birth order, the centre person among them.
+    rows: Vec<String>,
+    highlight: usize,
+}
+
+impl SiblingList {
+    /// Opens on whoever is next to the centre person, or on `prefer`.
+    fn new(doc: &Document, root: &str, prefer: Option<&str>) -> Option<Self> {
+        let rows = sibling_rows(doc, root);
+        if rows.len() < 2 {
+            return None;
+        }
+        let me = rows.iter().position(|x| x == root).unwrap_or(0);
+        let next = if me > 0 { me - 1 } else { me + 1 };
+        let highlight = prefer.and_then(|p| rows.iter().position(|x| x == p)).filter(|&i| i != me).unwrap_or(next);
+        Some(Self { root: root.to_string(), rows, highlight })
+    }
+}
+
+/// The centre person and their brothers and sisters, eldest first; those
+/// with no birth year last.
+fn sibling_rows(doc: &Document, root: &str) -> Vec<String> {
+    let mut rows = doc.siblings(root);
+    rows.push(root.to_string());
+    rows.sort_by_key(|x| doc.person(x).and_then(|p| p.birth_year).unwrap_or(i32::MAX));
+    rows
+}
+
+/// What happened at the siblings box this frame.
+enum StubEvent {
+    None,
+    Toggle,
+    Choose(usize),
 }
 
 struct Step {
     to: String,
     from: String,
+    /// The arrow that made it; its opposite retraces it.
+    dir: Vec2,
     /// Used once, on arriving.
     at: Option<Vec2>,
 }
 
 impl Default for TreeView {
     fn default() -> Self {
-        Self { mode: 0, gens_idx: 1, pan: Vec2::ZERO, zoom: 1.0, fit_pending: true, last_bounds: None, last_key: None, boxes: Vec::new(), stepped: None }
+        Self { mode: 0, gens_idx: 1, pan: Vec2::ZERO, zoom: 1.0, fit_pending: true, last_bounds: None, last_key: None, boxes: Vec::new(), stepped: None, siblings: None, shown: HashMap::new(), glide: None }
     }
 }
 
@@ -88,6 +150,12 @@ struct Canvas<'a> {
     clip: Rect,
     /// Every person's box drawn, in world coordinates, for the arrow keys.
     boxes: Vec<(String, Rect)>,
+    /// Mid-glide: how far each person's box still is from its place.
+    offsets: HashMap<String, Vec2>,
+    /// Mid-glide: the opacity of lines and of boxes new to the view.
+    fade: f32,
+    /// People drawn so far this frame; only a first box glides.
+    seen: HashSet<String>,
 }
 
 impl TreeView {
@@ -163,7 +231,10 @@ impl TreeView {
                 let (rect, resp) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
                 ui.data_mut(|d| d.insert_temp(egui::Id::new("tree_canvas_size"), rect.size()));
                 self.handle_input(ui, rect, &resp);
-                self.arrow_keys(ui, rect, root, actions);
+                if self.siblings.as_ref().is_some_and(|l| l.root != root) {
+                    self.siblings = None;
+                }
+                self.arrow_keys(ui, rect, doc, root, actions);
 
                 let mut child = ui.new_child(UiBuilder::new().max_rect(rect));
                 child.set_clip_rect(rect.shrink(1.0));
@@ -173,15 +244,63 @@ impl TreeView {
                 if fitting {
                     child.set_invisible();
                 }
+                // How far along a glide is: 0 at the old places, 1 at the new.
+                let now = ui.input(|i| i.time);
+                let eased = match &self.glide {
+                    Some(g) if !fitting => {
+                        let t = ((now - g.start) / GLIDE).clamp(0.0, 1.0) as f32;
+                        if t < 1.0 {
+                            ui.ctx().request_repaint();
+                        }
+                        1.0 - (1.0 - t).powi(3)
+                    }
+                    _ => 1.0,
+                };
+                if eased >= 1.0 && !fitting {
+                    self.glide = None;
+                }
+                let offsets: HashMap<String, Vec2> = self.glide.as_ref().map(|g| g.from.iter().map(|(x, d)| (x.clone(), *d * (1.0 - eased))).collect()).unwrap_or_default();
+                let fade = if self.glide.is_some() { eased } else { 1.0 };
                 let bounds = {
                     let path = homepath::find(ui.ctx(), doc, root);
-                    let mut canvas = Canvas { doc, root, path, actions, origin: rect.min + self.pan, zoom: self.zoom, clip: rect, boxes: Vec::new() };
+                    let mut canvas = Canvas { doc, root, path, actions, origin: rect.min + self.pan, zoom: self.zoom, clip: rect, boxes: Vec::new(), offsets, fade, seen: HashSet::new() };
                     let bounds = match self.mode {
                         MODE_ANCESTORS => canvas.ancestors(&mut child, gens),
                         MODE_BOTH => canvas.hourglass(&mut child, gens),
                         _ => canvas.descendants(&mut child, gens),
                     };
-                    self.boxes = canvas.boxes;
+                    self.boxes = std::mem::take(&mut canvas.boxes);
+                    // The siblings box, left of the centre person's row.
+                    let stub = stub_rect(&self.boxes, root).filter(|_| !doc.siblings(root).is_empty());
+                    let mut bounds = bounds;
+                    if let Some(stub) = stub {
+                        let count = doc.siblings(root).len();
+                        let mut faded = child.new_child(UiBuilder::new().max_rect(rect));
+                        faded.set_clip_rect(rect.shrink(1.0));
+                        faded.multiply_opacity(fade);
+                        if fitting {
+                            faded.set_invisible();
+                        }
+                        match canvas.siblings_stub(&mut faded, stub, count, self.siblings.as_ref()) {
+                            StubEvent::None => {}
+                            StubEvent::Toggle => {
+                                self.siblings = match self.siblings.take() {
+                                    Some(_) => None,
+                                    None => SiblingList::new(doc, root, None),
+                                };
+                            }
+                            StubEvent::Choose(i) => {
+                                if let Some(l) = self.siblings.take() {
+                                    // A sibling takes this person's place, so their own siblings box is where this one is.
+                                    let at = self.boxes.iter().find(|(x, _)| x == root).map(|(_, r)| self.pan + r.center().to_vec2() * self.zoom);
+                                    self.stepped = Some(Step { to: l.rows[i].clone(), from: root.to_string(), dir: vec2(-1.0, 0.0), at });
+                                    canvas.actions.push(Action::Select(l.rows[i].clone()));
+                                }
+                            }
+                        }
+                        self.boxes.push((STUB.to_string(), stub));
+                        bounds = bounds.union(stub);
+                    }
                     bounds
                 };
                 self.last_bounds = Some(bounds.expand(40.0));
@@ -192,11 +311,15 @@ impl TreeView {
                 if let (Some(at), Some(world)) = (arrived, root_box) {
                     self.pan = at - world.to_vec2() * self.zoom;
                     self.fit_pending = false;
+                    self.start_glide(now);
                     ui.ctx().request_repaint();
                 } else if fitting {
                     self.fit(rect, bounds.expand(40.0));
+                    self.start_glide(now);
                     self.fit_pending = false;
                     ui.ctx().request_repaint();
+                } else {
+                    self.remember_shown(now);
                 }
             });
     }
@@ -222,13 +345,70 @@ impl TreeView {
         }
     }
 
+    /// Where each person's (first) box lands on screen with the current
+    /// pan and zoom, canvas-relative.
+    fn places(&self) -> HashMap<String, Vec2> {
+        let mut out = HashMap::new();
+        for (x, r) in &self.boxes {
+            out.entry(x.clone()).or_insert(self.pan + r.center().to_vec2() * self.zoom);
+        }
+        out
+    }
+
+    /// After a new layout: everyone who was on screen glides from there.
+    fn start_glide(&mut self, now: f64) {
+        let new = self.places();
+        let from: HashMap<String, Vec2> = new.iter().filter_map(|(x, to)| Some((x.clone(), *self.shown.get(x)? - *to))).filter(|(_, d)| d.length() > 0.5).collect();
+        let animate = !self.shown.is_empty() && !from.is_empty();
+        self.glide = animate.then_some(Glide { start: now, from });
+    }
+
+    /// Records where boxes are shown this frame, mid-glide included.
+    fn remember_shown(&mut self, now: f64) {
+        let mut places = self.places();
+        if let Some(g) = &self.glide {
+            let t = ((now - g.start) / GLIDE).clamp(0.0, 1.0) as f32;
+            let left = (1.0 - t).powi(3);
+            for (x, d) in &g.from {
+                if let Some(p) = places.get_mut(x) {
+                    *p += *d * left;
+                }
+            }
+        }
+        self.shown = places;
+    }
+
     /// Arrow keys move the centre person to the nearest box that way on
     /// screen: a parent above, a child below, a partner beside (in the
     /// sideways Ancestors chart, parents are to the right). The way back
     /// is always the opposite key.
-    fn arrow_keys(&mut self, ui: &Ui, rect: Rect, root: &str, actions: &mut Vec<Action>) {
+    fn arrow_keys(&mut self, ui: &Ui, rect: Rect, doc: &Document, root: &str, actions: &mut Vec<Action>) {
         // Not while typing, nor with modifiers (Alt+arrows go back and forward).
         if ui.memory(|m| m.focused().is_some()) {
+            return;
+        }
+        if let Some(list) = self.siblings.as_mut() {
+            use egui::{Key, Modifiers};
+            let (up, down, go, close) = ui.input_mut(|i| {
+                let mut k = |key| i.consume_key(Modifiers::NONE, key);
+                (k(Key::ArrowUp), k(Key::ArrowDown), k(Key::ArrowLeft) | k(Key::Enter), k(Key::ArrowRight) | k(Key::Escape))
+            });
+            if up {
+                list.highlight = list.highlight.saturating_sub(1);
+            } else if down {
+                list.highlight = (list.highlight + 1).min(list.rows.len() - 1);
+            } else if close {
+                self.siblings = None;
+            } else if go {
+                let to = list.rows[list.highlight].clone();
+                if to != root {
+                    // A sibling takes this person's place, so their own siblings box is where this one is.
+                    let at = self.boxes.iter().find(|(x, _)| x == root).map(|(_, r)| self.pan + r.center().to_vec2() * self.zoom);
+                    self.stepped = Some(Step { to: to.clone(), from: root.to_string(), dir: vec2(-1.0, 0.0), at });
+                    actions.push(Action::Select(to));
+                }
+                self.siblings = None;
+            }
             return;
         }
         let dir = ui.input_mut(|i| {
@@ -238,11 +418,43 @@ impl TreeView {
                 .map(|(_, d)| d)
         });
         let Some(dir) = dir else { return };
-        let came_from = self.stepped.as_ref().filter(|s| s.to == root).map(|s| s.from.clone());
-        let Some((to, world)) = nearest(&self.boxes, root, dir, came_from.as_deref()) else { return };
+        let arrival = self.stepped.as_ref().filter(|s| s.to == root);
+        let came_from = arrival.map(|s| s.from.clone());
+        // The opposite of the last step goes back, even to someone this
+        // chart doesn't show (children, in the Ancestors chart).
+        if let Some(back) = arrival.filter(|s| s.dir == -dir).map(|s| s.from.clone()) {
+            let here = self.boxes.iter().find(|(x, _)| x == root).map(|(_, r)| self.pan + r.center().to_vec2() * self.zoom);
+            let there = self.boxes.iter().find(|(x, _)| *x == back).map(|(_, r)| self.pan + r.center().to_vec2() * self.zoom);
+            let at = there.or(here).filter(|p| rect.shrink(20.0).contains(rect.min + *p)).unwrap_or(rect.size() / 2.0);
+            self.stepped = Some(Step { to: back.clone(), from: root.to_string(), dir, at: Some(at) });
+            actions.push(Action::Select(back));
+            return;
+        }
+        // The relatives each way stands for come first: down to a child
+        // rather than a child's partner, up to a parent, across to a partner.
+        let mut kin = HashSet::new();
+        if dir.y < 0.0 {
+            kin.extend(doc.father(root).into_iter().chain(doc.mother(root)));
+        }
+        for f in doc.spouse_families(root) {
+            if dir.y > 0.0 {
+                kin.extend(doc.children(&f));
+            } else if dir.y == 0.0 {
+                kin.extend(doc.spouse_in(&f, root));
+            }
+        }
+        if dir.y == 0.0 {
+            kin.insert(STUB.to_string());
+        }
+        let Some((to, world)) = nearest(&self.boxes, root, dir, &kin) else { return };
+        if to == STUB {
+            // Onto the siblings box: open the list, on the person we came from if they're in it.
+            self.siblings = SiblingList::new(doc, root, came_from.as_deref());
+            return;
+        }
         let on_screen = rect.min + self.pan + world.center().to_vec2() * self.zoom;
         let at = if rect.shrink(20.0).contains(on_screen) { on_screen - rect.min } else { rect.size() / 2.0 };
-        self.stepped = Some(Step { to: to.clone(), from: root.to_string(), at: Some(at) });
+        self.stepped = Some(Step { to: to.clone(), from: root.to_string(), dir, at: Some(at) });
         actions.push(Action::Select(to));
     }
 
@@ -278,8 +490,9 @@ impl Canvas<'_> {
         FontId::proportional(size * self.zoom)
     }
 
+    /// A connector's stroke; connectors fade in after a new layout.
     fn stroke(&self, width: f32, color: Color32) -> Stroke {
-        Stroke::new((width * self.zoom).max(1.0), color)
+        Stroke::new((width * self.zoom).max(1.0), color.gamma_multiply(self.fade))
     }
 
     fn radius(&self, r: f32) -> CornerRadius {
@@ -320,6 +533,26 @@ impl Canvas<'_> {
 
     fn person_box(&mut self, ui: &mut Ui, world: Rect, xref: &str) {
         self.boxes.push((xref.to_string(), world));
+        let first = self.seen.insert(xref.to_string());
+        match first.then(|| self.offsets.get(xref).copied()).flatten() {
+            // Gliding from where they were: draw shifted.
+            Some(offset) => {
+                self.origin += offset;
+                self.draw_person(ui, world, xref);
+                self.origin -= offset;
+            }
+            // New to the view: fade in where they'll be.
+            None if self.fade < 1.0 => {
+                let mut faded = ui.new_child(UiBuilder::new().max_rect(ui.max_rect()));
+                faded.set_clip_rect(ui.clip_rect());
+                faded.multiply_opacity(self.fade);
+                self.draw_person(&mut faded, world, xref);
+            }
+            None => self.draw_person(ui, world, xref),
+        }
+    }
+
+    fn draw_person(&mut self, ui: &mut Ui, world: Rect, xref: &str) {
         let rect = self.rect(world);
         if !rect.intersects(self.clip) {
             return;
@@ -379,11 +612,85 @@ impl Canvas<'_> {
         person_context_menu(&resp, self.doc, xref, None, self.actions);
     }
 
+    /// The siblings box, and the list of siblings when it's open.
+    fn siblings_stub(&mut self, ui: &mut Ui, world: Rect, count: usize, list: Option<&SiblingList>) -> StubEvent {
+        let p = Theme::current(ui.ctx()).palette;
+        let rect = self.rect(world);
+        let mut event = StubEvent::None;
+        if rect.intersects(self.clip) {
+            let resp = ui.interact(rect.intersect(self.clip), ui.id().with("sibling_stub"), Sense::click());
+            let lit = resp.hovered() || list.is_some();
+            let color = if lit { p.focus } else { p.text_faint };
+            if lit {
+                ui.painter().rect_filled(rect, self.radius(10.0), mix(p.card, p.focus, 0.06));
+            }
+            dashed_rect(ui, rect, color);
+            if self.detailed() {
+                let label = format!("{count} sibling{}", if count == 1 { "" } else { "s" });
+                ui.painter().text(rect.center(), Align2::CENTER_CENTER, label, self.font(13.0), color);
+            }
+            let tip = "Brothers and sisters: click, or press ← to choose one";
+            if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip).clicked() {
+                event = StubEvent::Toggle;
+            }
+        }
+        let Some(list) = list else { return event };
+        // The list doesn't zoom: it hangs below the box at reading size.
+        let n = list.rows.len();
+        let top = self.list_row(world, n, 0) - vec2(0.0, ROW_H / 2.0);
+        let frame = Rect::from_min_size(pos2(top.x - LIST_W / 2.0, top.y), vec2(LIST_W, ROW_H * list.rows.len() as f32)).expand(4.0);
+        let painter = ui.painter();
+        painter.rect_filled(frame.translate(vec2(0.0, 3.0)), CornerRadius::same(10), Color32::from_black_alpha(if p.is_dark { 70 } else { 24 }));
+        painter.rect(frame, CornerRadius::same(10), p.card, Stroke::new(1.0, p.border), StrokeKind::Inside);
+        for (i, x) in list.rows.iter().enumerate() {
+            let Some(person) = self.doc.person(x) else { continue };
+            let row = Rect::from_center_size(self.list_row(world, n, i), vec2(LIST_W, ROW_H));
+            let me = *x == list.root;
+            let resp = ui.interact(row, ui.id().with(("sibling_row", i)), if me { Sense::hover() } else { Sense::click() });
+            if i == list.highlight || (resp.hovered() && !me) {
+                ui.painter().rect_filled(row.shrink2(vec2(4.0, 2.0)), CornerRadius::same(6), mix(p.card, p.focus, if i == list.highlight { 0.16 } else { 0.07 }));
+            }
+            let accent = sex_color(&p, person.sex);
+            ui.painter().circle_filled(pos2(row.left() + 16.0, row.center().y), 4.0, accent);
+            let name_font = FontId::new(13.5, if me { fonts::semibold() } else { egui::FontFamily::Proportional });
+            let name = fit_text(ui, &person.display, &name_font, LIST_W - 110.0);
+            let color = if me { p.text_muted } else { p.text };
+            ui.painter().text(pos2(row.left() + 28.0, row.center().y), Align2::LEFT_CENTER, name, name_font, color);
+            let right = if me { "this person".to_string() } else { person.lifespan() };
+            ui.painter().text(pos2(row.right() - 12.0, row.center().y), Align2::RIGHT_CENTER, right, FontId::proportional(11.5), p.text_faint);
+            if !me && resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                event = StubEvent::Choose(i);
+            }
+        }
+        event
+    }
+
+    /// Where row `i` of the open sibling list (of `n` rows) is centred on
+    /// screen: under the box, or over it if there's no room, and kept
+    /// inside the canvas.
+    fn list_row(&self, stub: Rect, n: usize, i: usize) -> Pos2 {
+        let s = self.rect(stub);
+        let h = ROW_H * n as f32;
+        let x = s.center().x.clamp(self.clip.left() + LIST_W / 2.0 + 8.0, (self.clip.right() - LIST_W / 2.0 - 8.0).max(self.clip.left() + LIST_W / 2.0 + 8.0));
+        let below = s.bottom() + 8.0;
+        let top = if below + h > self.clip.bottom() - 8.0 && s.top() - 8.0 - h > self.clip.top() { s.top() - 8.0 - h } else { below };
+        pos2(x, top + ROW_H * (i as f32 + 0.5))
+    }
+
     fn avatar(&self, ui: &Ui, center: Pos2, radius: f32, person: &PersonSummary) {
         paint_avatar(ui, self.pt(center), self.px(radius), person);
     }
 
     fn add_box(&mut self, ui: &mut Ui, world: Rect, label: &str, anchor: &str, rel: Relation) {
+        if self.fade < 1.0 {
+            let mut faded = ui.new_child(UiBuilder::new().max_rect(ui.max_rect()));
+            faded.set_clip_rect(ui.clip_rect());
+            faded.multiply_opacity(self.fade);
+            let fade = std::mem::replace(&mut self.fade, 1.0);
+            self.add_box(&mut faded, world, label, anchor, rel);
+            self.fade = fade;
+            return;
+        }
         let rect = self.rect(world);
         if !rect.intersects(self.clip) || crate::widgets::read_only(ui.ctx()) {
             return;
@@ -767,10 +1074,17 @@ impl Canvas<'_> {
 /// Each of a unit's families, in order: its partner and where their box
 /// goes, beside the person's box `me`. The first partner is on the left
 /// when the unit says so; the rest follow on the right.
+/// Where the siblings box goes: left of whatever is left-most in the
+/// centre person's row (a partner may be on that side).
+fn stub_rect(boxes: &[(String, Rect)], root: &str) -> Option<Rect> {
+    let me = boxes.iter().find(|(x, _)| x == root)?.1;
+    let left = boxes.iter().map(|(_, r)| r).filter(|r| (r.center().y - me.center().y).abs() < 1.0 && r.max.x <= me.max.x).map(|r| r.left()).fold(me.left(), f32::min);
+    Some(Rect::from_center_size(pos2(left - COUPLE_GAP - STUB_W / 2.0, me.center().y), vec2(STUB_W, STUB_H)))
+}
+
 /// The person whose box is nearest `from`'s in direction `dir` (a unit
-/// vector), within 45° of it; `prefer` wins if it's among them, so the
-/// opposite key retraces a step.
-fn nearest(boxes: &[(String, Rect)], from: &str, dir: Vec2, prefer: Option<&str>) -> Option<(String, Rect)> {
+/// vector), within 45° of it (70° for `kin`), anyone in `kin` first.
+fn nearest(boxes: &[(String, Rect)], from: &str, dir: Vec2, kin: &HashSet<String>) -> Option<(String, Rect)> {
     let start = boxes.iter().find(|(x, _)| x == from)?.1.center();
     let ahead: Vec<(&String, &Rect, f32)> = boxes
         .iter()
@@ -779,15 +1093,13 @@ fn nearest(boxes: &[(String, Rect)], from: &str, dir: Vec2, prefer: Option<&str>
             let d = r.center() - start;
             let along = d.dot(dir);
             let across = (d.x * dir.y - d.y * dir.x).abs();
-            (along > 1.0 && across < along).then_some((x, r, along + 2.0 * across))
+            // Close family counts from further round (about 70°).
+            let cone = if kin.contains(x.as_str()) { 3.0 } else { 1.0 };
+            (along > 1.0 && across < along * cone).then_some((x, r, along + 2.0 * across))
         })
         .collect();
-    if let Some(p) = prefer
-        && let Some((x, r, _)) = ahead.iter().filter(|(x, _, _)| x.as_str() == p).min_by(|a, b| a.2.total_cmp(&b.2))
-    {
-        return Some(((*x).clone(), **r));
-    }
-    ahead.into_iter().min_by(|a, b| a.2.total_cmp(&b.2)).map(|(x, r, _)| (x.clone(), *r))
+    let close = ahead.iter().filter(|(x, _, _)| kin.contains(x.as_str())).min_by(|a, b| a.2.total_cmp(&b.2));
+    close.or_else(|| ahead.iter().min_by(|a, b| a.2.total_cmp(&b.2))).map(|(x, r, _)| ((*x).clone(), **r))
 }
 
 fn partner_rects(u: &Unit, me: Rect, fams: &[(String, Option<String>, Vec<String>)]) -> Vec<(Option<String>, Option<Rect>)> {
@@ -894,11 +1206,48 @@ mod tests {
     fn arrows_pick_the_nearest_box_that_way() {
         // Dad and Mum above, a partner beside, two children below.
         let boxes = [at("me", 0.0, 0.0), at("dad", -118.0, -136.0), at("mum", 118.0, -136.0), at("wife", 244.0, 0.0), at("kid1", 0.0, 136.0), at("kid2", 244.0, 136.0)];
-        let go = |d: Vec2, prefer| nearest(&boxes, "me", d, prefer).map(|(x, _)| x);
-        assert_eq!(go(vec2(0.0, -1.0), None).as_deref(), Some("dad"));
-        assert_eq!(go(vec2(0.0, -1.0), Some("mum")).as_deref(), Some("mum"));
-        assert_eq!(go(vec2(1.0, 0.0), None).as_deref(), Some("wife"));
-        assert_eq!(go(vec2(0.0, 1.0), None).as_deref(), Some("kid1"));
-        assert_eq!(go(vec2(-1.0, 0.0), None), None);
+        let none = HashSet::new();
+        let go = |d: Vec2| nearest(&boxes, "me", d, &none).map(|(x, _)| x);
+        assert_eq!(go(vec2(0.0, -1.0)).as_deref(), Some("dad"));
+        assert_eq!(go(vec2(1.0, 0.0)).as_deref(), Some("wife"));
+        assert_eq!(go(vec2(0.0, 1.0)).as_deref(), Some("kid1"));
+        assert_eq!(go(vec2(-1.0, 0.0)), None);
+    }
+
+    #[test]
+    fn the_siblings_box_sits_left_of_the_row_and_is_reached_by_left() {
+        let mut boxes = vec![at("me", 0.0, 0.0), at("wife", 244.0, 0.0), at("kid", 0.0, 136.0)];
+        let stub = stub_rect(&boxes, "me").unwrap();
+        assert!(stub.right() < boxes[0].1.left());
+        assert_eq!(stub.center().y, 0.0);
+        // With a partner on the left too, it goes beyond them.
+        boxes.push(at("first wife", -244.0, 0.0));
+        let stub = stub_rect(&boxes, "me").unwrap();
+        assert!(stub.right() < boxes[3].1.left());
+        boxes.pop();
+        boxes.push((STUB.to_string(), stub_rect(&boxes, "me").unwrap()));
+        assert_eq!(nearest(&boxes, "me", vec2(-1.0, 0.0), &HashSet::new()).map(|(x, _)| x).as_deref(), Some(STUB));
+    }
+
+    #[test]
+    fn down_goes_to_a_child_before_a_child_in_law() {
+        // The son's wife happens to sit right below; the son is off to the side.
+        let boxes = [at("me", 0.0, 0.0), at("son", -180.0, 136.0), at("son's wife", 40.0, 136.0)];
+        let kin = HashSet::from(["son".to_string()]);
+        assert_eq!(nearest(&boxes, "me", vec2(0.0, 1.0), &kin).map(|(x, _)| x).as_deref(), Some("son"));
+        assert_eq!(nearest(&boxes, "me", vec2(0.0, 1.0), &HashSet::new()).map(|(x, _)| x).as_deref(), Some("son's wife"));
+    }
+
+    #[test]
+    fn siblings_list_in_birth_order_opening_next_to_me() {
+        let ged = "0 HEAD\n0 @I1@ INDI\n1 NAME Ann /X/\n1 BIRT\n2 DATE 1950\n1 FAMC @F1@\n0 @I2@ INDI\n1 NAME Bob /X/\n1 BIRT\n2 DATE 1945\n1 FAMC @F1@\n0 @I3@ INDI\n1 NAME Cy /X/\n1 BIRT\n2 DATE 1955\n1 FAMC @F1@\n0 @F1@ FAM\n1 CHIL @I1@\n1 CHIL @I2@\n1 CHIL @I3@\n0 TRLR\n";
+        let (doc, _) = Document::from_bytes(ged.as_bytes());
+        assert_eq!(sibling_rows(&doc, "I1"), ["I2", "I1", "I3"]);
+        let l = SiblingList::new(&doc, "I1", None).unwrap();
+        assert_eq!(l.rows[l.highlight], "I2");
+        let l = SiblingList::new(&doc, "I1", Some("I3")).unwrap();
+        assert_eq!(l.rows[l.highlight], "I3");
+        let l = SiblingList::new(&doc, "I2", None).unwrap();
+        assert_eq!(l.rows[l.highlight], "I1");
     }
 }
