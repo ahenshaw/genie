@@ -56,11 +56,23 @@ pub struct TreeView {
     fit_pending: bool,
     last_bounds: Option<Rect>,
     last_key: Option<(String, usize, usize)>,
+    /// Each person's box in the last frame, in world coordinates.
+    boxes: Vec<(String, Rect)>,
+    /// After an arrow key: who it moved to, from whom, and where on the
+    /// canvas their box was, so the new tree is drawn with them there.
+    stepped: Option<Step>,
+}
+
+struct Step {
+    to: String,
+    from: String,
+    /// Used once, on arriving.
+    at: Option<Vec2>,
 }
 
 impl Default for TreeView {
     fn default() -> Self {
-        Self { mode: 0, gens_idx: 1, pan: Vec2::ZERO, zoom: 1.0, fit_pending: true, last_bounds: None, last_key: None }
+        Self { mode: 0, gens_idx: 1, pan: Vec2::ZERO, zoom: 1.0, fit_pending: true, last_bounds: None, last_key: None, boxes: Vec::new(), stepped: None }
     }
 }
 
@@ -74,6 +86,8 @@ struct Canvas<'a> {
     origin: Pos2,
     zoom: f32,
     clip: Rect,
+    /// Every person's box drawn, in world coordinates, for the arrow keys.
+    boxes: Vec<(String, Rect)>,
 }
 
 impl TreeView {
@@ -126,7 +140,7 @@ impl TreeView {
                 }
                 ui.label(RichText::new(format!("{:.0}%", self.zoom * 100.0)).size(12.0).color(p.text_muted));
                 if ui.available_width() > 420.0 {
-                    ui.label(RichText::new("Drag to pan · Ctrl+scroll to zoom · click to focus").size(12.0).color(p.text_faint));
+                    ui.label(RichText::new("Drag to pan · Ctrl+scroll to zoom · click or arrow keys to move").size(12.0).color(p.text_faint));
                 }
             });
         });
@@ -149,6 +163,7 @@ impl TreeView {
                 let (rect, resp) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
                 ui.data_mut(|d| d.insert_temp(egui::Id::new("tree_canvas_size"), rect.size()));
                 self.handle_input(ui, rect, &resp);
+                self.arrow_keys(ui, rect, root, actions);
 
                 let mut child = ui.new_child(UiBuilder::new().max_rect(rect));
                 child.set_clip_rect(rect.shrink(1.0));
@@ -160,15 +175,25 @@ impl TreeView {
                 }
                 let bounds = {
                     let path = homepath::find(ui.ctx(), doc, root);
-                    let mut canvas = Canvas { doc, root, path, actions, origin: rect.min + self.pan, zoom: self.zoom, clip: rect };
-                    match self.mode {
+                    let mut canvas = Canvas { doc, root, path, actions, origin: rect.min + self.pan, zoom: self.zoom, clip: rect, boxes: Vec::new() };
+                    let bounds = match self.mode {
                         MODE_ANCESTORS => canvas.ancestors(&mut child, gens),
                         MODE_BOTH => canvas.hourglass(&mut child, gens),
                         _ => canvas.descendants(&mut child, gens),
-                    }
+                    };
+                    self.boxes = canvas.boxes;
+                    bounds
                 };
                 self.last_bounds = Some(bounds.expand(40.0));
-                if fitting {
+                // Arrived by arrow key: same zoom, with the new centre person
+                // where their box was, so the eye can follow.
+                let arrived = if fitting { self.stepped.as_mut().filter(|s| s.to == root).and_then(|s| s.at.take()) } else { None };
+                let root_box = self.boxes.iter().find(|(x, _)| x == root).map(|(_, r)| r.center());
+                if let (Some(at), Some(world)) = (arrived, root_box) {
+                    self.pan = at - world.to_vec2() * self.zoom;
+                    self.fit_pending = false;
+                    ui.ctx().request_repaint();
+                } else if fitting {
                     self.fit(rect, bounds.expand(40.0));
                     self.fit_pending = false;
                     ui.ctx().request_repaint();
@@ -195,6 +220,30 @@ impl TreeView {
         } else if scroll != Vec2::ZERO {
             self.pan += scroll;
         }
+    }
+
+    /// Arrow keys move the centre person to the nearest box that way on
+    /// screen: a parent above, a child below, a partner beside (in the
+    /// sideways Ancestors chart, parents are to the right). The way back
+    /// is always the opposite key.
+    fn arrow_keys(&mut self, ui: &Ui, rect: Rect, root: &str, actions: &mut Vec<Action>) {
+        // Not while typing, nor with modifiers (Alt+arrows go back and forward).
+        if ui.memory(|m| m.focused().is_some()) {
+            return;
+        }
+        let dir = ui.input_mut(|i| {
+            [(egui::Key::ArrowUp, vec2(0.0, -1.0)), (egui::Key::ArrowDown, vec2(0.0, 1.0)), (egui::Key::ArrowLeft, vec2(-1.0, 0.0)), (egui::Key::ArrowRight, vec2(1.0, 0.0))]
+                .into_iter()
+                .find(|(k, _)| i.consume_key(egui::Modifiers::NONE, *k))
+                .map(|(_, d)| d)
+        });
+        let Some(dir) = dir else { return };
+        let came_from = self.stepped.as_ref().filter(|s| s.to == root).map(|s| s.from.clone());
+        let Some((to, world)) = nearest(&self.boxes, root, dir, came_from.as_deref()) else { return };
+        let on_screen = rect.min + self.pan + world.center().to_vec2() * self.zoom;
+        let at = if rect.shrink(20.0).contains(on_screen) { on_screen - rect.min } else { rect.size() / 2.0 };
+        self.stepped = Some(Step { to: to.clone(), from: root.to_string(), at: Some(at) });
+        actions.push(Action::Select(to));
     }
 
     /// Changes zoom keeping the world point under `anchor` (canvas-relative) fixed.
@@ -270,6 +319,7 @@ impl Canvas<'_> {
     }
 
     fn person_box(&mut self, ui: &mut Ui, world: Rect, xref: &str) {
+        self.boxes.push((xref.to_string(), world));
         let rect = self.rect(world);
         if !rect.intersects(self.clip) {
             return;
@@ -717,6 +767,29 @@ impl Canvas<'_> {
 /// Each of a unit's families, in order: its partner and where their box
 /// goes, beside the person's box `me`. The first partner is on the left
 /// when the unit says so; the rest follow on the right.
+/// The person whose box is nearest `from`'s in direction `dir` (a unit
+/// vector), within 45° of it; `prefer` wins if it's among them, so the
+/// opposite key retraces a step.
+fn nearest(boxes: &[(String, Rect)], from: &str, dir: Vec2, prefer: Option<&str>) -> Option<(String, Rect)> {
+    let start = boxes.iter().find(|(x, _)| x == from)?.1.center();
+    let ahead: Vec<(&String, &Rect, f32)> = boxes
+        .iter()
+        .filter(|(x, _)| x != from)
+        .filter_map(|(x, r)| {
+            let d = r.center() - start;
+            let along = d.dot(dir);
+            let across = (d.x * dir.y - d.y * dir.x).abs();
+            (along > 1.0 && across < along).then_some((x, r, along + 2.0 * across))
+        })
+        .collect();
+    if let Some(p) = prefer
+        && let Some((x, r, _)) = ahead.iter().filter(|(x, _, _)| x.as_str() == p).min_by(|a, b| a.2.total_cmp(&b.2))
+    {
+        return Some(((*x).clone(), **r));
+    }
+    ahead.into_iter().min_by(|a, b| a.2.total_cmp(&b.2)).map(|(x, r, _)| (x.clone(), *r))
+}
+
 fn partner_rects(u: &Unit, me: Rect, fams: &[(String, Option<String>, Vec<String>)]) -> Vec<(Option<String>, Option<Rect>)> {
     let step = BOX_W + COUPLE_GAP;
     let mut right = 1.0;
@@ -806,5 +879,26 @@ impl DescendantTree {
             ),
         };
         Rect::from_min_size(pos2(left, top), vec2(BOX_W, BOX_H))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(x: &str, cx: f32, cy: f32) -> (String, Rect) {
+        (x.to_string(), Rect::from_center_size(pos2(cx, cy), vec2(BOX_W, BOX_H)))
+    }
+
+    #[test]
+    fn arrows_pick_the_nearest_box_that_way() {
+        // Dad and Mum above, a partner beside, two children below.
+        let boxes = [at("me", 0.0, 0.0), at("dad", -118.0, -136.0), at("mum", 118.0, -136.0), at("wife", 244.0, 0.0), at("kid1", 0.0, 136.0), at("kid2", 244.0, 136.0)];
+        let go = |d: Vec2, prefer| nearest(&boxes, "me", d, prefer).map(|(x, _)| x);
+        assert_eq!(go(vec2(0.0, -1.0), None).as_deref(), Some("dad"));
+        assert_eq!(go(vec2(0.0, -1.0), Some("mum")).as_deref(), Some("mum"));
+        assert_eq!(go(vec2(1.0, 0.0), None).as_deref(), Some("wife"));
+        assert_eq!(go(vec2(0.0, 1.0), None).as_deref(), Some("kid1"));
+        assert_eq!(go(vec2(-1.0, 0.0), None), None);
     }
 }

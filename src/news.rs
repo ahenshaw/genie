@@ -15,6 +15,12 @@ pub struct Item {
 /// Newest first.
 pub const NEWS: &[Item] = &[
     Item {
+        id: 3,
+        date: "10 December 2026",
+        title: "Walk the tree with the arrow keys",
+        body: "In the Tree section, the arrow keys move to the next person that way: up to a parent, down to a child, sideways to a partner (in the Ancestors chart, parents are to the right). Each step makes them the centre person, and the opposite key takes you back.",
+    },
+    Item {
         id: 2,
         date: "10 December 2026",
         title: "Add another family's GEDCOM file to your tree",
