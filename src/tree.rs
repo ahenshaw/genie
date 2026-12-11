@@ -276,7 +276,7 @@ impl TreeView {
                 let bounds = {
                     let path = homepath::find(ui.ctx(), doc, root);
                     // Who ↓ goes to, in the sideways chart, for its partner box.
-                    let partner = (self.mode == MODE_ANCESTORS).then(|| self.key_target(doc, root, DOWN)).flatten().map(|(x, _)| x);
+                    let partner = (self.mode == MODE_ANCESTORS).then(|| self.key_target(doc, root, DOWN, false)).flatten().map(|(x, _)| x);
                     let mut canvas = Canvas { doc, root, path, actions, origin: rect.min + self.pan, zoom: self.zoom, clip: rect, boxes: Vec::new(), offsets, fade, seen: HashSet::new() };
                     let bounds = match self.mode {
                         MODE_ANCESTORS => canvas.ancestors(&mut child, gens),
@@ -436,7 +436,13 @@ impl TreeView {
     /// Where arrow `dir` goes from `root`, and whether that retraces the
     /// last step: the opposite of an arrow's step goes back, even to
     /// someone this chart doesn't show (children, in the Ancestors chart).
-    fn key_target(&self, doc: &Document, root: &str, dir: Vec2) -> Option<(String, bool)> {
+    /// With `mother`, the parent key goes to the mother (else the father)
+    /// rather than back the way you came.
+    fn key_target(&self, doc: &Document, root: &str, dir: Vec2, mother: bool) -> Option<(String, bool)> {
+        let towards_parents = if self.mode == MODE_ANCESTORS { dir.x > 0.0 } else { dir.y < 0.0 };
+        if mother && towards_parents {
+            return doc.mother(root).or_else(|| doc.father(root)).map(|x| (x, false));
+        }
         let arrival = self.stepped.as_ref().filter(|s| s.to == root && s.mode == self.mode);
         if let Some(s) = arrival.filter(|s| s.dir == -dir) {
             return Some((s.from.clone(), true));
@@ -447,7 +453,8 @@ impl TreeView {
 
     /// Arrow keys walk the family (see [`step_target`]), making each
     /// person the centre person. The opposite key retraces an arrow's
-    /// step, in the same chart.
+    /// step, in the same chart. Shift with the parent key goes to the
+    /// mother instead of the father.
     fn arrow_keys(&mut self, ui: &Ui, rect: Rect, doc: &Document, root: &str, actions: &mut Vec<Action>) {
         // Not while typing, nor with modifiers (Alt+arrows go back and forward).
         if ui.memory(|m| m.focused().is_some()) {
@@ -481,14 +488,21 @@ impl TreeView {
             }
             return;
         }
-        let dir = ui.input_mut(|i| {
+        // Shift first: the plain key would match a shifted press too.
+        // Shift with the parent key goes to the mother's side.
+        let key = ui.input_mut(|i| {
             [(egui::Key::ArrowUp, vec2(0.0, -1.0)), (egui::Key::ArrowDown, vec2(0.0, 1.0)), (egui::Key::ArrowLeft, vec2(-1.0, 0.0)), (egui::Key::ArrowRight, vec2(1.0, 0.0))]
                 .into_iter()
-                .find(|(k, _)| i.consume_key(egui::Modifiers::NONE, *k))
-                .map(|(_, d)| d)
+                .find_map(|(k, d)| {
+                    if i.consume_key(egui::Modifiers::SHIFT, k) {
+                        Some((d, true))
+                    } else {
+                        i.consume_key(egui::Modifiers::NONE, k).then_some((d, false))
+                    }
+                })
         });
-        let Some(dir) = dir else { return };
-        let Some((to, _)) = self.key_target(doc, root, dir) else { return };
+        let Some((dir, mother)) = key else { return };
+        let Some((to, _)) = self.key_target(doc, root, dir, mother) else { return };
         if to == STUB {
             // Onto the siblings box: open the list, on the person we came from if they're in it.
             let came_from = self.stepped.as_ref().filter(|s| s.to == root && s.mode == self.mode).map(|s| s.from.clone());
