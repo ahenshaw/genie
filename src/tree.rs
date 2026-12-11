@@ -310,6 +310,18 @@ impl TreeView {
                 let root_box = self.boxes.iter().find(|(x, _)| x == root).map(|(_, r)| r.center());
                 if let (Some(at), Some(world)) = (arrived, root_box) {
                     self.pan = at - world.to_vec2() * self.zoom;
+                    // Then nudge it back in if it spills out of the canvas:
+                    // all of it if it fits, else at least the centre person.
+                    let tree = Rect::from_min_max((self.pan + bounds.min.to_vec2() * self.zoom).to_pos2(), (self.pan + bounds.max.to_vec2() * self.zoom).to_pos2());
+                    let keep = if tree.width() <= rect.width() - 40.0 && tree.height() <= rect.height() - 40.0 {
+                        tree
+                    } else {
+                        let r = self.boxes.iter().find(|(x, _)| x == root).map(|(_, r)| *r).unwrap_or(bounds);
+                        Rect::from_min_max((self.pan + r.min.to_vec2() * self.zoom).to_pos2(), (self.pan + r.max.to_vec2() * self.zoom).to_pos2())
+                    };
+                    let inner = Rect::from_min_size(Pos2::ZERO, rect.size()).shrink(20.0);
+                    let push = |lo: f32, hi: f32, min: f32, max: f32| if lo < min { min - lo } else if hi > max { max - hi } else { 0.0 };
+                    self.pan += vec2(push(keep.left(), keep.right(), inner.left(), inner.right()), push(keep.top(), keep.bottom(), inner.top(), inner.bottom()));
                     self.fit_pending = false;
                     self.start_glide(now);
                     ui.ctx().request_repaint();
@@ -430,30 +442,16 @@ impl TreeView {
             actions.push(Action::Select(back));
             return;
         }
-        // The relatives each way stands for come first: down to a child
-        // rather than a child's partner, up to a parent, across to a partner.
-        let mut kin = HashSet::new();
-        if dir.y < 0.0 {
-            kin.extend(doc.father(root).into_iter().chain(doc.mother(root)));
-        }
-        for f in doc.spouse_families(root) {
-            if dir.y > 0.0 {
-                kin.extend(doc.children(&f));
-            } else if dir.y == 0.0 {
-                kin.extend(doc.spouse_in(&f, root));
-            }
-        }
-        if dir.y == 0.0 {
-            kin.insert(STUB.to_string());
-        }
-        let Some((to, world)) = nearest(&self.boxes, root, dir, &kin) else { return };
+        let Some(to) = step_target(doc, &self.boxes, root, dir, self.mode == MODE_ANCESTORS) else { return };
         if to == STUB {
             // Onto the siblings box: open the list, on the person we came from if they're in it.
             self.siblings = SiblingList::new(doc, root, came_from.as_deref());
             return;
         }
-        let on_screen = rect.min + self.pan + world.center().to_vec2() * self.zoom;
-        let at = if rect.shrink(20.0).contains(on_screen) { on_screen - rect.min } else { rect.size() / 2.0 };
+        // Keep the eye on them: they take their box's place on screen, or
+        // this person's if the chart didn't show them.
+        let screen = |x: &str| self.boxes.iter().find(|(b, _)| b == x).map(|(_, r)| self.pan + r.center().to_vec2() * self.zoom);
+        let at = screen(&to).or_else(|| screen(root)).filter(|p| rect.shrink(20.0).contains(rect.min + *p)).unwrap_or(rect.size() / 2.0);
         self.stepped = Some(Step { to: to.clone(), from: root.to_string(), dir, at: Some(at) });
         actions.push(Action::Select(to));
     }
@@ -1082,24 +1080,50 @@ fn stub_rect(boxes: &[(String, Rect)], root: &str) -> Option<Rect> {
     Some(Rect::from_center_size(pos2(left - COUPLE_GAP - STUB_W / 2.0, me.center().y), vec2(STUB_W, STUB_H)))
 }
 
-/// The person whose box is nearest `from`'s in direction `dir` (a unit
-/// vector), within 45° of it (70° for `kin`), anyone in `kin` first.
-fn nearest(boxes: &[(String, Rect)], from: &str, dir: Vec2, kin: &HashSet<String>) -> Option<(String, Rect)> {
+/// Who an arrow key goes to from `root` (or [`STUB`], the siblings box).
+/// By family, not by what happens to sit that way on screen: up is the
+/// father (else the mother); down a child, the nearest shown or else the
+/// eldest; across a partner on that side, or the siblings box on the left.
+/// The sideways Ancestors chart puts parents to the right, father above
+/// mother, and shows no children: there right and up are the father and
+/// down the mother.
+fn step_target(doc: &Document, boxes: &[(String, Rect)], root: &str, dir: Vec2, ancestors_chart: bool) -> Option<String> {
+    let father_first = || doc.father(root).or_else(|| doc.mother(root));
+    if dir.y < 0.0 || (ancestors_chart && dir.x > 0.0) {
+        return father_first();
+    }
+    if dir.y > 0.0 {
+        if ancestors_chart {
+            return doc.mother(root).or_else(|| doc.father(root));
+        }
+        let children: HashSet<String> = doc.spouse_families(root).iter().flat_map(|f| doc.children(f)).collect();
+        let shown = nearest(boxes, root, dir, &children).map(|(x, _)| x);
+        return shown.or_else(|| {
+            let mut kids: Vec<String> = children.into_iter().collect();
+            kids.sort_by_key(|x| (doc.person(x).and_then(|p| p.birth_year).unwrap_or(i32::MAX), x.clone()));
+            kids.into_iter().next()
+        });
+    }
+    let mut across: HashSet<String> = doc.spouse_families(root).iter().filter_map(|f| doc.spouse_in(f, root)).collect();
+    across.insert(STUB.to_string());
+    nearest(boxes, root, dir, &across).map(|(x, _)| x)
+}
+
+/// Of the boxes of people in `among`, the one nearest `from`'s in
+/// direction `dir` (a unit vector), within about 70° of it.
+fn nearest(boxes: &[(String, Rect)], from: &str, dir: Vec2, among: &HashSet<String>) -> Option<(String, Rect)> {
     let start = boxes.iter().find(|(x, _)| x == from)?.1.center();
     let ahead: Vec<(&String, &Rect, f32)> = boxes
         .iter()
-        .filter(|(x, _)| x != from)
+        .filter(|(x, _)| x != from && among.contains(x))
         .filter_map(|(x, r)| {
             let d = r.center() - start;
             let along = d.dot(dir);
             let across = (d.x * dir.y - d.y * dir.x).abs();
-            // Close family counts from further round (about 70°).
-            let cone = if kin.contains(x.as_str()) { 3.0 } else { 1.0 };
-            (along > 1.0 && across < along * cone).then_some((x, r, along + 2.0 * across))
+            (along > 1.0 && across < along * 3.0).then_some((x, r, along + 2.0 * across))
         })
         .collect();
-    let close = ahead.iter().filter(|(x, _, _)| kin.contains(x.as_str())).min_by(|a, b| a.2.total_cmp(&b.2));
-    close.or_else(|| ahead.iter().min_by(|a, b| a.2.total_cmp(&b.2))).map(|(x, r, _)| ((*x).clone(), **r))
+    ahead.into_iter().min_by(|a, b| a.2.total_cmp(&b.2)).map(|(x, r, _)| (x.clone(), *r))
 }
 
 fn partner_rects(u: &Unit, me: Rect, fams: &[(String, Option<String>, Vec<String>)]) -> Vec<(Option<String>, Option<Rect>)> {
@@ -1202,20 +1226,57 @@ mod tests {
         (x.to_string(), Rect::from_center_size(pos2(cx, cy), vec2(BOX_W, BOX_H)))
     }
 
+    /// Me (I1, born 1950) with Dad (I2) and Mum (I3); my wife (I4); our
+    /// children Old (I5, 1975) and Young (I6, 1980); Young's husband (I7).
+    /// A great-grandfather (I8) to make sure nobody distant is chosen.
+    const FAMILY: &str = "0 HEAD\n0 @I1@ INDI\n1 NAME Me /X/\n1 BIRT\n2 DATE 1950\n1 FAMC @F1@\n1 FAMS @F2@\n0 @I2@ INDI\n1 NAME Dad /X/\n1 FAMS @F1@\n0 @I3@ INDI\n1 NAME Mum /Y/\n1 FAMS @F1@\n0 @I4@ INDI\n1 NAME Wife /Z/\n1 FAMS @F2@\n0 @I5@ INDI\n1 NAME Old /X/\n1 BIRT\n2 DATE 1975\n1 FAMC @F2@\n0 @I6@ INDI\n1 NAME Young /X/\n1 BIRT\n2 DATE 1980\n1 FAMC @F2@\n1 FAMS @F3@\n0 @I7@ INDI\n1 NAME Husband /W/\n1 FAMS @F3@\n0 @I8@ INDI\n1 NAME Great /X/\n0 @F1@ FAM\n1 HUSB @I2@\n1 WIFE @I3@\n1 CHIL @I1@\n0 @F2@ FAM\n1 HUSB @I1@\n1 WIFE @I4@\n1 CHIL @I5@\n1 CHIL @I6@\n0 @F3@ FAM\n1 HUSB @I7@\n1 WIFE @I6@\n0 TRLR\n";
+
+    const UP: Vec2 = vec2(0.0, -1.0);
+    const DOWN: Vec2 = vec2(0.0, 1.0);
+    const LEFT: Vec2 = vec2(-1.0, 0.0);
+    const RIGHT: Vec2 = vec2(1.0, 0.0);
+
     #[test]
-    fn arrows_pick_the_nearest_box_that_way() {
-        // Dad and Mum above, a partner beside, two children below.
-        let boxes = [at("me", 0.0, 0.0), at("dad", -118.0, -136.0), at("mum", 118.0, -136.0), at("wife", 244.0, 0.0), at("kid1", 0.0, 136.0), at("kid2", 244.0, 136.0)];
-        let none = HashSet::new();
-        let go = |d: Vec2| nearest(&boxes, "me", d, &none).map(|(x, _)| x);
-        assert_eq!(go(vec2(0.0, -1.0)).as_deref(), Some("dad"));
-        assert_eq!(go(vec2(1.0, 0.0)).as_deref(), Some("wife"));
-        assert_eq!(go(vec2(0.0, 1.0)).as_deref(), Some("kid1"));
-        assert_eq!(go(vec2(-1.0, 0.0)), None);
+    fn up_is_the_father_whatever_sits_above() {
+        let (doc, _) = Document::from_bytes(FAMILY.as_bytes());
+        // A distant ancestor exactly above, the parents well off to the side.
+        let boxes = [at("I1", 0.0, 0.0), at("I8", 0.0, -400.0), at("I2", -300.0, -136.0), at("I3", 300.0, -136.0)];
+        assert_eq!(step_target(&doc, &boxes, "I1", UP, false).as_deref(), Some("I2"));
+        assert_eq!(step_target(&doc, &[], "I1", UP, true).as_deref(), Some("I2"));
+        // Without a father, the mother.
+        assert_eq!(step_target(&doc, &[], "I4", UP, false), None);
     }
 
     #[test]
-    fn the_siblings_box_sits_left_of_the_row_and_is_reached_by_left() {
+    fn down_is_a_child_never_a_child_in_law() {
+        let (doc, _) = Document::from_bytes(FAMILY.as_bytes());
+        // Young's husband sits right below; the children are off to the sides.
+        let boxes = [at("I1", 0.0, 0.0), at("I7", 0.0, 136.0), at("I5", -300.0, 136.0), at("I6", 250.0, 136.0)];
+        assert_eq!(step_target(&doc, &boxes, "I1", DOWN, false).as_deref(), Some("I6"));
+        // None shown: the eldest.
+        assert_eq!(step_target(&doc, &[], "I1", DOWN, false).as_deref(), Some("I5"));
+    }
+
+    #[test]
+    fn across_is_a_partner_or_the_siblings_box() {
+        let (doc, _) = Document::from_bytes(FAMILY.as_bytes());
+        let mut boxes = vec![at("I1", 0.0, 0.0), at("I4", 244.0, 0.0), at("I5", -244.0, 136.0)];
+        assert_eq!(step_target(&doc, &boxes, "I1", RIGHT, false).as_deref(), Some("I4"));
+        // Nothing on the left but a child below: no move.
+        assert_eq!(step_target(&doc, &boxes, "I1", LEFT, false), None);
+        boxes.push((STUB.to_string(), stub_rect(&boxes, "I1").unwrap()));
+        assert_eq!(step_target(&doc, &boxes, "I1", LEFT, false).as_deref(), Some(STUB));
+    }
+
+    #[test]
+    fn the_ancestors_chart_fans_parents_to_the_right() {
+        let (doc, _) = Document::from_bytes(FAMILY.as_bytes());
+        assert_eq!(step_target(&doc, &[], "I1", RIGHT, true).as_deref(), Some("I2"));
+        assert_eq!(step_target(&doc, &[], "I1", DOWN, true).as_deref(), Some("I3"));
+    }
+
+    #[test]
+    fn the_siblings_box_sits_left_of_the_row() {
         let mut boxes = vec![at("me", 0.0, 0.0), at("wife", 244.0, 0.0), at("kid", 0.0, 136.0)];
         let stub = stub_rect(&boxes, "me").unwrap();
         assert!(stub.right() < boxes[0].1.left());
@@ -1224,18 +1285,6 @@ mod tests {
         boxes.push(at("first wife", -244.0, 0.0));
         let stub = stub_rect(&boxes, "me").unwrap();
         assert!(stub.right() < boxes[3].1.left());
-        boxes.pop();
-        boxes.push((STUB.to_string(), stub_rect(&boxes, "me").unwrap()));
-        assert_eq!(nearest(&boxes, "me", vec2(-1.0, 0.0), &HashSet::new()).map(|(x, _)| x).as_deref(), Some(STUB));
-    }
-
-    #[test]
-    fn down_goes_to_a_child_before_a_child_in_law() {
-        // The son's wife happens to sit right below; the son is off to the side.
-        let boxes = [at("me", 0.0, 0.0), at("son", -180.0, 136.0), at("son's wife", 40.0, 136.0)];
-        let kin = HashSet::from(["son".to_string()]);
-        assert_eq!(nearest(&boxes, "me", vec2(0.0, 1.0), &kin).map(|(x, _)| x).as_deref(), Some("son"));
-        assert_eq!(nearest(&boxes, "me", vec2(0.0, 1.0), &HashSet::new()).map(|(x, _)| x).as_deref(), Some("son's wife"));
     }
 
     #[test]
