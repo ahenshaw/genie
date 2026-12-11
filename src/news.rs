@@ -15,6 +15,12 @@ pub struct Item {
 /// Newest first.
 pub const NEWS: &[Item] = &[
     Item {
+        id: 4,
+        date: "11 December 2026",
+        title: "Every tree chart can be drawn sideways",
+        body: "In the Tree section, choose Down or Sideways beside Ancestors · Descendants · Both. Sideways, ancestors fan out to the right and descendants to the left, so in the Both chart the centre person sits in the middle with each partner stacked beside them. The arrow keys turn with the chart: → to the father, ← to a child, ↑ ↓ to a partner or the siblings box. Genie remembers which way you like it.",
+    },
+    Item {
         id: 3,
         date: "10 December 2026",
         title: "Walk the tree with the arrow keys",

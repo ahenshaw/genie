@@ -278,6 +278,11 @@ impl GenieApp {
             if let Some(r) = storage.get_string("graph_reach").and_then(|r| r.parse().ok()) {
                 app.graph.set_reach(r);
             }
+            match storage.get_string("tree_orientation").as_deref() {
+                Some("down") => app.tree.set_sideways(false),
+                Some("sideways") => app.tree.set_sideways(true),
+                _ => {}
+            }
             if let Some(n) = storage.get_string("not_dupes") {
                 for (path, pair) in n.lines().filter_map(|l| l.split_once('\t')) {
                     app.not_dupes.entry(path.to_string()).or_default().insert(pair.to_string());
@@ -336,7 +341,9 @@ impl GenieApp {
         self.history_pos = 0;
         self.selected = None;
         self.editor = None;
+        let sideways = self.tree.sideways();
         self.tree = TreeView::default();
+        self.tree.set_sideways(sideways);
         self.graph.reset();
         self.search.clear();
         if let Some(x) = first {
@@ -2505,6 +2512,7 @@ impl eframe::App for GenieApp {
         storage.set_string("homes", homes.join("\n"));
         storage.set_string("graph_links", self.graph.mode().label().to_string());
         storage.set_string("graph_reach", self.graph.reach().to_string());
+        storage.set_string("tree_orientation", if self.tree.sideways() { "sideways" } else { "down" }.to_string());
         let recent: Vec<String> = self.recent.iter().map(|p| p.display().to_string()).collect();
         storage.set_string("recent", recent.join("\n"));
         let last_open = self.doc.as_ref().and_then(|d| d.path.as_ref());
