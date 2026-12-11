@@ -77,6 +77,10 @@ pub struct TreeView {
     stepped: Option<Step>,
     /// The centre person's siblings, opened from the siblings box.
     siblings: Option<SiblingList>,
+    /// Who the partner box (in `boxes` as [`PARTNER`]) names. It stands in
+    /// for them in a glide, so they rise from it into the centre, and the
+    /// person left behind sinks into it.
+    partner: Option<String>,
     /// Where each person's box was on screen last frame (canvas-relative),
     /// as shown, so the next layout can glide from there.
     shown: HashMap<String, Vec2>,
@@ -142,7 +146,7 @@ struct Step {
 
 impl Default for TreeView {
     fn default() -> Self {
-        Self { mode: 0, gens_idx: 1, pan: Vec2::ZERO, zoom: 1.0, fit_pending: true, last_bounds: None, last_key: None, boxes: Vec::new(), stepped: None, siblings: None, shown: HashMap::new(), glide: None }
+        Self { mode: 0, gens_idx: 1, pan: Vec2::ZERO, zoom: 1.0, fit_pending: true, last_bounds: None, last_key: None, boxes: Vec::new(), stepped: None, siblings: None, partner: None, shown: HashMap::new(), glide: None }
     }
 }
 
@@ -313,13 +317,18 @@ impl TreeView {
                         bounds = bounds.union(stub);
                     }
                     let me = self.boxes.iter().find(|(x, _)| x == root).map(|(_, r)| *r);
+                    self.partner = None;
                     if let (Some(to), Some(me)) = (partner, me) {
                         let at = Rect::from_center_size(pos2(me.center().x, me.bottom() + COUPLE_GAP + STUB_H / 2.0), vec2(BOX_W, STUB_H));
                         let partners = partners_of(doc, root);
                         let nth = partners.iter().position(|x| *x == to).map(|i| (i + 1, partners.len()));
                         let mut faded = child.new_child(UiBuilder::new().max_rect(rect));
                         faded.set_clip_rect(rect.shrink(1.0));
-                        faded.multiply_opacity(fade);
+                        // Gliding in from the centre (the person just left) it
+                        // needn't fade in as well.
+                        if !canvas.offsets.contains_key(&to) {
+                            faded.multiply_opacity(fade);
+                        }
                         if fitting {
                             faded.set_invisible();
                         }
@@ -327,9 +336,10 @@ impl TreeView {
                             // They take this person's place, as with the ↓ key.
                             let here = self.pan + me.center().to_vec2() * self.zoom;
                             self.stepped = Some(Step { to: to.clone(), from: root.to_string(), dir: DOWN, mode: self.mode, at: Some(here) });
-                            canvas.actions.push(Action::Select(to));
+                            canvas.actions.push(Action::Select(to.clone()));
                         }
                         self.boxes.push((PARTNER.to_string(), at));
+                        self.partner = Some(to);
                         bounds = bounds.union(at);
                     }
                     bounds
@@ -393,6 +403,7 @@ impl TreeView {
     fn places(&self) -> HashMap<String, Vec2> {
         let mut out = HashMap::new();
         for (x, r) in &self.boxes {
+            let x = if x == PARTNER { self.partner.as_ref().unwrap_or(x) } else { x };
             out.entry(x.clone()).or_insert(self.pan + r.center().to_vec2() * self.zoom);
         }
         out
@@ -649,7 +660,8 @@ impl Canvas<'_> {
     /// they are. True when clicked.
     fn partner_stub(&mut self, ui: &mut Ui, world: Rect, xref: &str, nth: Option<(usize, usize)>) -> bool {
         let p = Theme::current(ui.ctx()).palette;
-        let rect = self.rect(world);
+        // Mid-glide, still on its way from where this person was.
+        let rect = self.rect(world).translate(self.offsets.get(xref).copied().unwrap_or_default());
         if !rect.intersects(self.clip) {
             return false;
         }
