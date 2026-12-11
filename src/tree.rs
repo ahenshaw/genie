@@ -284,10 +284,37 @@ impl TreeView {
                         _ => canvas.descendants(&mut child, gens),
                     };
                     self.boxes = std::mem::take(&mut canvas.boxes);
+                    let mut bounds = bounds;
+                    // The partner box first, so an open sibling list covers it.
+                    let me = self.boxes.iter().find(|(x, _)| x == root).map(|(_, r)| *r);
+                    self.partner = None;
+                    if let (Some(to), Some(me)) = (partner, me) {
+                        let at = Rect::from_center_size(pos2(me.center().x, me.bottom() + COUPLE_GAP + STUB_H / 2.0), vec2(BOX_W, STUB_H));
+                        let partners = partners_of(doc, root);
+                        let nth = partners.iter().position(|x| *x == to).map(|i| (i + 1, partners.len()));
+                        let mut faded = child.new_child(UiBuilder::new().max_rect(rect));
+                        faded.set_clip_rect(rect.shrink(1.0));
+                        // Gliding in from the centre (the person just left) it
+                        // needn't fade in as well.
+                        if !canvas.offsets.contains_key(&to) {
+                            faded.multiply_opacity(fade);
+                        }
+                        if fitting {
+                            faded.set_invisible();
+                        }
+                        if canvas.partner_stub(&mut faded, at, &to, nth) {
+                            // They take this person's place, as with the ↓ key.
+                            let here = self.pan + me.center().to_vec2() * self.zoom;
+                            self.stepped = Some(Step { to: to.clone(), from: root.to_string(), dir: DOWN, mode: self.mode, at: Some(here) });
+                            canvas.actions.push(Action::Select(to.clone()));
+                        }
+                        self.boxes.push((PARTNER.to_string(), at));
+                        self.partner = Some(to);
+                        bounds = bounds.union(at);
+                    }
                     // The siblings box: left of the centre person's row, or
                     // above them in the sideways Ancestors chart.
                     let stub = stub_rect(&self.boxes, root, self.mode == MODE_ANCESTORS).filter(|_| !doc.siblings(root).is_empty());
-                    let mut bounds = bounds;
                     if let Some(stub) = stub {
                         let count = doc.siblings(root).len();
                         let mut faded = child.new_child(UiBuilder::new().max_rect(rect));
@@ -315,32 +342,6 @@ impl TreeView {
                         }
                         self.boxes.push((STUB.to_string(), stub));
                         bounds = bounds.union(stub);
-                    }
-                    let me = self.boxes.iter().find(|(x, _)| x == root).map(|(_, r)| *r);
-                    self.partner = None;
-                    if let (Some(to), Some(me)) = (partner, me) {
-                        let at = Rect::from_center_size(pos2(me.center().x, me.bottom() + COUPLE_GAP + STUB_H / 2.0), vec2(BOX_W, STUB_H));
-                        let partners = partners_of(doc, root);
-                        let nth = partners.iter().position(|x| *x == to).map(|i| (i + 1, partners.len()));
-                        let mut faded = child.new_child(UiBuilder::new().max_rect(rect));
-                        faded.set_clip_rect(rect.shrink(1.0));
-                        // Gliding in from the centre (the person just left) it
-                        // needn't fade in as well.
-                        if !canvas.offsets.contains_key(&to) {
-                            faded.multiply_opacity(fade);
-                        }
-                        if fitting {
-                            faded.set_invisible();
-                        }
-                        if canvas.partner_stub(&mut faded, at, &to, nth) {
-                            // They take this person's place, as with the ↓ key.
-                            let here = self.pan + me.center().to_vec2() * self.zoom;
-                            self.stepped = Some(Step { to: to.clone(), from: root.to_string(), dir: DOWN, mode: self.mode, at: Some(here) });
-                            canvas.actions.push(Action::Select(to.clone()));
-                        }
-                        self.boxes.push((PARTNER.to_string(), at));
-                        self.partner = Some(to);
-                        bounds = bounds.union(at);
                     }
                     bounds
                 };
