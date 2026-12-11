@@ -82,6 +82,9 @@ pub struct TreeView {
     /// After an arrow key: who it moved to, from whom, and where on the
     /// canvas their box was, so the new tree is drawn with them there.
     stepped: Option<Step>,
+    /// The steps that led here, oldest first: each opposite key takes one
+    /// back, so → → → then ← ← ← ends where it began.
+    trail: Vec<Crumb>,
     /// The centre person's siblings, opened from the siblings box.
     siblings: Option<SiblingList>,
     /// Who the partner box (in `boxes` as [`PARTNER`]) names. It stands in
@@ -138,6 +141,14 @@ enum StubEvent {
     Choose(usize),
 }
 
+/// One step on the trail: who it went from and to, and how.
+struct Crumb {
+    to: String,
+    from: String,
+    dir: Vec2,
+    mode: (usize, bool),
+}
+
 struct Step {
     to: String,
     from: String,
@@ -154,7 +165,7 @@ struct Step {
 
 impl Default for TreeView {
     fn default() -> Self {
-        Self { mode: 0, gens_idx: 1, pan: Vec2::ZERO, zoom: 1.0, fit_pending: true, last_bounds: None, last_key: None, sideways: true, boxes: Vec::new(), stepped: None, siblings: None, partner: None, shown: HashMap::new(), glide: None }
+        Self { mode: 0, gens_idx: 1, pan: Vec2::ZERO, zoom: 1.0, fit_pending: true, last_bounds: None, last_key: None, sideways: true, boxes: Vec::new(), stepped: None, trail: Vec::new(), siblings: None, partner: None, shown: HashMap::new(), glide: None }
     }
 }
 
@@ -344,7 +355,7 @@ impl TreeView {
                         if canvas.partner_stub(&mut faded, at, &to, nth) {
                             // They take this person's place, as with the key.
                             let here = self.pan + me.center().to_vec2() * self.zoom;
-                            self.stepped = Some(Step { to: to.clone(), from: root.to_string(), dir: self.across(), mode: (self.mode, self.sideways), at: Some(here) });
+                            self.record(Step { to: to.clone(), from: root.to_string(), dir: self.across(), mode: (self.mode, self.sideways), at: Some(here) }, false);
                             canvas.actions.push(Action::Select(to.clone()));
                         }
                         self.boxes.push((PARTNER.to_string(), at));
@@ -374,7 +385,7 @@ impl TreeView {
                                 if let Some(l) = self.siblings.take() {
                                     // A sibling takes this person's place, so their own siblings box is where this one is.
                                     let at = self.boxes.iter().find(|(x, _)| x == root).map(|(_, r)| self.pan + r.center().to_vec2() * self.zoom);
-                                    self.stepped = Some(Step { to: l.rows[i].clone(), from: root.to_string(), dir: Vec2::ZERO, mode: (self.mode, self.sideways), at });
+                                    self.record(Step { to: l.rows[i].clone(), from: root.to_string(), dir: Vec2::ZERO, mode: (self.mode, self.sideways), at }, false);
                                     canvas.actions.push(Action::Select(l.rows[i].clone()));
                                 }
                             }
@@ -472,8 +483,28 @@ impl TreeView {
         self.shown = places;
     }
 
-    /// Where arrow `dir` goes from `root`, and whether that retraces the
-    /// last step: the opposite of an arrow's step goes back, even to
+    /// Makes a step: remembered for the arrival, and on the trail (taken
+    /// off it if it goes `back`). A trail that doesn't lead to where the
+    /// step starts (someone was picked another way) is dropped first.
+    fn record(&mut self, step: Step, back: bool) {
+        if back {
+            self.trail.pop();
+        } else {
+            if self.trail.last().is_some_and(|c| c.to != step.from || c.mode != step.mode) {
+                self.trail.clear();
+            }
+            self.trail.push(Crumb { to: step.to.clone(), from: step.from.clone(), dir: step.dir, mode: step.mode });
+        }
+        self.stepped = Some(step);
+    }
+
+    /// The last step on the trail, if it led to `root` in this chart.
+    fn arrival(&self, root: &str) -> Option<&Crumb> {
+        self.trail.last().filter(|c| c.to == root && c.mode == (self.mode, self.sideways))
+    }
+
+    /// Where arrow `dir` goes from `root`, and whether that retraces a
+    /// step on the trail: the opposite of an arrow's step goes back, even to
     /// someone this chart doesn't show (children, in the Ancestors chart).
     /// With `mother`, the parent key goes to the mother (else the father)
     /// rather than back the way you came.
@@ -482,7 +513,7 @@ impl TreeView {
         if mother && towards_parents {
             return doc.mother(root).or_else(|| doc.father(root)).map(|x| (x, false));
         }
-        let arrival = self.stepped.as_ref().filter(|s| s.to == root && s.mode == (self.mode, self.sideways));
+        let arrival = self.arrival(root);
         if let Some(s) = arrival.filter(|s| s.dir == -dir) {
             return Some((s.from.clone(), true));
         }
@@ -520,7 +551,7 @@ impl TreeView {
                 if to != root {
                     // A sibling takes this person's place, so their own siblings box is where this one is.
                     let at = self.boxes.iter().find(|(x, _)| x == root).map(|(_, r)| self.pan + r.center().to_vec2() * self.zoom);
-                    self.stepped = Some(Step { to: to.clone(), from: root.to_string(), dir: Vec2::ZERO, mode: (self.mode, self.sideways), at });
+                    self.record(Step { to: to.clone(), from: root.to_string(), dir: Vec2::ZERO, mode: (self.mode, self.sideways), at }, false);
                     actions.push(Action::Select(to));
                 }
                 self.siblings = None;
@@ -541,10 +572,10 @@ impl TreeView {
                 })
         });
         let Some((dir, mother)) = key else { return };
-        let Some((to, _)) = self.key_target(doc, root, dir, mother) else { return };
+        let Some((to, back)) = self.key_target(doc, root, dir, mother) else { return };
         if to == STUB {
             // Onto the siblings box: open the list, on the person we came from if they're in it.
-            let came_from = self.stepped.as_ref().filter(|s| s.to == root && s.mode == (self.mode, self.sideways)).map(|s| s.from.clone());
+            let came_from = self.arrival(root).map(|s| s.from.clone());
             self.siblings = SiblingList::new(doc, root, came_from.as_deref());
             return;
         }
@@ -552,7 +583,7 @@ impl TreeView {
         // this person's if the chart didn't show them.
         let screen = |x: &str| self.boxes.iter().find(|(b, _)| b == x).map(|(_, r)| self.pan + r.center().to_vec2() * self.zoom);
         let at = screen(&to).or_else(|| screen(root)).filter(|p| rect.shrink(20.0).contains(rect.min + *p)).unwrap_or(rect.size() / 2.0);
-        self.stepped = Some(Step { to: to.clone(), from: root.to_string(), dir, mode: (self.mode, self.sideways), at: Some(at) });
+        self.record(Step { to: to.clone(), from: root.to_string(), dir, mode: (self.mode, self.sideways), at: Some(at) }, back);
         actions.push(Action::Select(to));
     }
 
@@ -1543,6 +1574,26 @@ mod tests {
         assert_eq!(step_target(&doc, &boxes, "I1", UP, true, true, None).as_deref(), Some(STUB));
         // Down the page, the Ancestors chart's partner key is →.
         assert_eq!(step_target(&doc, &[], "I1", RIGHT, false, false, None).as_deref(), Some("I4"));
+    }
+
+    #[test]
+    fn the_opposite_keys_retrace_the_whole_trail() {
+        let (doc, _) = Document::from_bytes(FAMILY.as_bytes());
+        // Sideways Ancestors: from Old (I5) → to Me (I1), → to Dad (I2).
+        let mut tv = TreeView::default();
+        let mut root = "I5".to_string();
+        let mut walk = |tv: &mut TreeView, dir: Vec2| {
+            let (to, back) = tv.key_target(&doc, &root, dir, false).unwrap();
+            tv.record(Step { to: to.clone(), from: root.clone(), dir, mode: (tv.mode, tv.sideways), at: None }, back);
+            root = to.clone();
+            to
+        };
+        assert_eq!(walk(&mut tv, RIGHT), "I1");
+        assert_eq!(walk(&mut tv, RIGHT), "I2");
+        assert_eq!(walk(&mut tv, LEFT), "I1");
+        assert_eq!(walk(&mut tv, LEFT), "I5");
+        // Off the trail, ← is a child again (Old has none).
+        assert!(tv.key_target(&doc, "I5", LEFT, false).is_none());
     }
 
     #[test]
