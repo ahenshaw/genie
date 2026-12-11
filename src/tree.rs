@@ -49,11 +49,15 @@ const DETAIL_ZOOM: f32 = 0.35;
 /// The "siblings" box beside the centre person; it stands in for them in
 /// the arrow keys' list of boxes.
 const STUB: &str = "\u{1}siblings";
+/// The partner box below the centre person in the sideways Ancestors
+/// chart, which shows no partners otherwise.
+const PARTNER: &str = "\u{1}partner";
 const STUB_W: f32 = 150.0;
 const STUB_H: f32 = 44.0;
 /// The open sibling list's rows, in screen points (it doesn't zoom).
 const ROW_H: f32 = 40.0;
 const LIST_W: f32 = 260.0;
+const DOWN: Vec2 = vec2(0.0, 1.0);
 /// How long boxes take to glide to their new places, in seconds.
 const GLIDE: f64 = 0.35;
 
@@ -267,6 +271,8 @@ impl TreeView {
                 let fade = if self.glide.is_some() { eased } else { 1.0 };
                 let bounds = {
                     let path = homepath::find(ui.ctx(), doc, root);
+                    // Who ↓ goes to, in the sideways chart, for its partner box.
+                    let partner = (self.mode == MODE_ANCESTORS).then(|| self.key_target(doc, root, DOWN)).flatten().map(|(x, _)| x);
                     let mut canvas = Canvas { doc, root, path, actions, origin: rect.min + self.pan, zoom: self.zoom, clip: rect, boxes: Vec::new(), offsets, fade, seen: HashSet::new() };
                     let bounds = match self.mode {
                         MODE_ANCESTORS => canvas.ancestors(&mut child, gens),
@@ -305,6 +311,26 @@ impl TreeView {
                         }
                         self.boxes.push((STUB.to_string(), stub));
                         bounds = bounds.union(stub);
+                    }
+                    let me = self.boxes.iter().find(|(x, _)| x == root).map(|(_, r)| *r);
+                    if let (Some(to), Some(me)) = (partner, me) {
+                        let at = Rect::from_center_size(pos2(me.center().x, me.bottom() + COUPLE_GAP + STUB_H / 2.0), vec2(BOX_W, STUB_H));
+                        let partners = partners_of(doc, root);
+                        let nth = partners.iter().position(|x| *x == to).map(|i| (i + 1, partners.len()));
+                        let mut faded = child.new_child(UiBuilder::new().max_rect(rect));
+                        faded.set_clip_rect(rect.shrink(1.0));
+                        faded.multiply_opacity(fade);
+                        if fitting {
+                            faded.set_invisible();
+                        }
+                        if canvas.partner_stub(&mut faded, at, &to, nth) {
+                            // They take this person's place, as with the ↓ key.
+                            let here = self.pan + me.center().to_vec2() * self.zoom;
+                            self.stepped = Some(Step { to: to.clone(), from: root.to_string(), dir: DOWN, mode: self.mode, at: Some(here) });
+                            canvas.actions.push(Action::Select(to));
+                        }
+                        self.boxes.push((PARTNER.to_string(), at));
+                        bounds = bounds.union(at);
                     }
                     bounds
                 };
@@ -395,6 +421,18 @@ impl TreeView {
         self.shown = places;
     }
 
+    /// Where arrow `dir` goes from `root`, and whether that retraces the
+    /// last step: the opposite of an arrow's step goes back, even to
+    /// someone this chart doesn't show (children, in the Ancestors chart).
+    fn key_target(&self, doc: &Document, root: &str, dir: Vec2) -> Option<(String, bool)> {
+        let arrival = self.stepped.as_ref().filter(|s| s.to == root && s.mode == self.mode);
+        if let Some(s) = arrival.filter(|s| s.dir == -dir) {
+            return Some((s.from.clone(), true));
+        }
+        let came_from = arrival.map(|s| s.from.as_str());
+        step_target(doc, &self.boxes, root, dir, self.mode == MODE_ANCESTORS, came_from).map(|x| (x, false))
+    }
+
     /// Arrow keys walk the family (see [`step_target`]), making each
     /// person the centre person. The opposite key retraces an arrow's
     /// step, in the same chart.
@@ -438,21 +476,10 @@ impl TreeView {
                 .map(|(_, d)| d)
         });
         let Some(dir) = dir else { return };
-        let arrival = self.stepped.as_ref().filter(|s| s.to == root && s.mode == self.mode);
-        let came_from = arrival.map(|s| s.from.clone());
-        // The opposite of the last step goes back, even to someone this
-        // chart doesn't show (children, in the Ancestors chart).
-        if let Some(back) = arrival.filter(|s| s.dir == -dir).map(|s| s.from.clone()) {
-            let here = self.boxes.iter().find(|(x, _)| x == root).map(|(_, r)| self.pan + r.center().to_vec2() * self.zoom);
-            let there = self.boxes.iter().find(|(x, _)| *x == back).map(|(_, r)| self.pan + r.center().to_vec2() * self.zoom);
-            let at = there.or(here).filter(|p| rect.shrink(20.0).contains(rect.min + *p)).unwrap_or(rect.size() / 2.0);
-            self.stepped = Some(Step { to: back.clone(), from: root.to_string(), dir, mode: self.mode, at: Some(at) });
-            actions.push(Action::Select(back));
-            return;
-        }
-        let Some(to) = step_target(doc, &self.boxes, root, dir, self.mode == MODE_ANCESTORS, came_from.as_deref()) else { return };
+        let Some((to, _)) = self.key_target(doc, root, dir) else { return };
         if to == STUB {
             // Onto the siblings box: open the list, on the person we came from if they're in it.
+            let came_from = self.stepped.as_ref().filter(|s| s.to == root && s.mode == self.mode).map(|s| s.from.clone());
             self.siblings = SiblingList::new(doc, root, came_from.as_deref());
             return;
         }
@@ -616,6 +643,35 @@ impl Canvas<'_> {
             self.actions.push(Action::Edit(xref.to_string()));
         }
         person_context_menu(&resp, self.doc, xref, None, self.actions);
+    }
+
+    /// The partner box: who ↓ goes to, and which of several partners
+    /// they are. True when clicked.
+    fn partner_stub(&mut self, ui: &mut Ui, world: Rect, xref: &str, nth: Option<(usize, usize)>) -> bool {
+        let p = Theme::current(ui.ctx()).palette;
+        let rect = self.rect(world);
+        if !rect.intersects(self.clip) {
+            return false;
+        }
+        let Some(person) = self.doc.person(xref) else { return false };
+        let resp = ui.interact(rect.intersect(self.clip), ui.id().with("partner_stub"), Sense::click());
+        let color = if resp.hovered() { p.focus } else { p.text_faint };
+        if resp.hovered() {
+            ui.painter().rect_filled(rect, self.radius(10.0), mix(p.card, p.focus, 0.06));
+        }
+        dashed_rect(ui, rect, color);
+        if self.detailed() {
+            let caption = match nth {
+                Some((i, n)) if n > 1 => format!("partner, {i} of {n}"),
+                _ => "partner".to_string(),
+            };
+            let font = self.font(13.0);
+            let name = fit_text(ui, &person.display, &font, rect.width() - self.px(24.0));
+            let c = rect.center();
+            ui.painter().text(c - vec2(0.0, self.px(7.0)), Align2::CENTER_CENTER, name, font, if resp.hovered() { p.focus } else { p.text_muted });
+            ui.painter().text(c + vec2(0.0, self.px(10.0)), Align2::CENTER_CENTER, caption, self.font(11.0), p.text_faint);
+        }
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Partner: click, or press ↓, to go to them").clicked()
     }
 
     /// The siblings box, and the list of siblings when it's open. In the
@@ -1098,14 +1154,16 @@ fn stub_rect(boxes: &[(String, Rect)], root: &str, sideways: bool) -> Option<Rec
     Some(Rect::from_center_size(pos2(left - COUPLE_GAP - STUB_W / 2.0, me.center().y), vec2(STUB_W, STUB_H)))
 }
 
-/// Who an arrow key goes to from `root` (or [`STUB`], the siblings box).
+/// Who an arrow key goes to from `root` (or [`STUB`], the siblings box);
+/// [`TreeView::key_target`] adds going back the way you came.
 /// By family, not by what happens to sit that way on screen. Down the
 /// page (Descendants, Both): ↑ is the father (else the mother); ↓ a
 /// child, the nearest shown or else the eldest; ← → a partner on that
 /// side, or the siblings box on the left. The sideways Ancestors chart
 /// turns that a quarter: → is the father, ← a child, ↓ a partner and ↑
 /// the siblings box above. There ↓ goes to the other parent of the child
-/// we came from, or else on past the partner we came from.
+/// we came from, or else on past the partner we came from (back to them,
+/// if they're the only one), so ↓ ↓ goes round them all.
 fn step_target(doc: &Document, boxes: &[(String, Rect)], root: &str, dir: Vec2, sideways: bool, came_from: Option<&str>) -> Option<String> {
     let (parent, child) = if sideways { (dir.x > 0.0, dir.x < 0.0) } else { (dir.y < 0.0, dir.y > 0.0) };
     if parent {
@@ -1127,7 +1185,7 @@ fn step_target(doc: &Document, boxes: &[(String, Rect)], root: &str, dir: Vec2, 
             let partners: Vec<(String, &String)> = families.iter().filter_map(|f| Some((doc.spouse_in(f, root)?, f))).collect();
             let theirs = partners.iter().find(|(_, f)| came_from.is_some_and(|c| doc.children(f).iter().any(|k| k == c)));
             let at = partners.iter().position(|(x, _)| Some(x.as_str()) == came_from);
-            let next = at.map_or(partners.first(), |i| partners.get((i + 1) % partners.len()).filter(|_| partners.len() > 1));
+            let next = at.map_or(partners.first(), |i| partners.get((i + 1) % partners.len()));
             theirs.or(next).map(|(x, _)| x.clone())
         } else {
             boxes.iter().any(|(x, _)| x == STUB).then(|| STUB.to_string())
@@ -1136,6 +1194,11 @@ fn step_target(doc: &Document, boxes: &[(String, Rect)], root: &str, dir: Vec2, 
     let mut across: HashSet<String> = families.iter().filter_map(|f| doc.spouse_in(f, root)).collect();
     across.insert(STUB.to_string());
     nearest(boxes, root, dir, &across).map(|(x, _)| x)
+}
+
+/// Everyone `root` has a family with, in the order of their families.
+fn partners_of(doc: &Document, root: &str) -> Vec<String> {
+    doc.spouse_families(root).iter().filter_map(|f| doc.spouse_in(f, root)).collect()
 }
 
 /// Of the boxes of people in `among`, the one nearest `from`'s in
@@ -1261,7 +1324,6 @@ mod tests {
     const FAMILY: &str = "0 HEAD\n0 @I1@ INDI\n1 NAME Me /X/\n1 BIRT\n2 DATE 1950\n1 FAMC @F1@\n1 FAMS @F2@\n0 @I2@ INDI\n1 NAME Dad /X/\n1 FAMS @F1@\n0 @I3@ INDI\n1 NAME Mum /Y/\n1 FAMS @F1@\n0 @I4@ INDI\n1 NAME Wife /Z/\n1 FAMS @F2@\n0 @I5@ INDI\n1 NAME Old /X/\n1 BIRT\n2 DATE 1975\n1 FAMC @F2@\n0 @I6@ INDI\n1 NAME Young /X/\n1 BIRT\n2 DATE 1980\n1 FAMC @F2@\n1 FAMS @F3@\n0 @I7@ INDI\n1 NAME Husband /W/\n1 FAMS @F3@\n0 @I8@ INDI\n1 NAME Great /X/\n0 @F1@ FAM\n1 HUSB @I2@\n1 WIFE @I3@\n1 CHIL @I1@\n0 @F2@ FAM\n1 HUSB @I1@\n1 WIFE @I4@\n1 CHIL @I5@\n1 CHIL @I6@\n0 @F3@ FAM\n1 HUSB @I7@\n1 WIFE @I6@\n0 TRLR\n";
 
     const UP: Vec2 = vec2(0.0, -1.0);
-    const DOWN: Vec2 = vec2(0.0, 1.0);
     const LEFT: Vec2 = vec2(-1.0, 0.0);
     const RIGHT: Vec2 = vec2(1.0, 0.0);
 
@@ -1324,6 +1386,8 @@ mod tests {
         assert_eq!(down(Some("I4")).as_deref(), Some("I5"));
         assert_eq!(down(Some("I3")).as_deref(), Some("I5"));
         assert_eq!(down(Some("I5")).as_deref(), Some("I3"));
+        // A sole partner: ↓ goes back to them.
+        assert_eq!(step_target(&doc, &[], "I3", DOWN, true, Some("I1")).as_deref(), Some("I1"));
     }
 
     #[test]
