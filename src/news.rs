@@ -15,6 +15,12 @@ pub struct Item {
 /// Newest first.
 pub const NEWS: &[Item] = &[
     Item {
+        id: 5,
+        date: "11 December 2026",
+        title: "Swipe to walk the tree on a phone or tablet",
+        body: "On a touch screen, a quick swipe in the Tree section does what an arrow key does. The chart follows your finger: swipe left to bring in what's on the right, as → would, and swipe up to bring in what's below, as ↓ would. A slow drag still moves the chart around.",
+    },
+    Item {
         id: 4,
         date: "11 December 2026",
         title: "Every tree chart can be drawn sideways",

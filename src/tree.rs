@@ -64,6 +64,10 @@ const LIST_W: f32 = 260.0;
 const DOWN: Vec2 = vec2(0.0, 1.0);
 /// How long boxes take to glide to their new places, in seconds.
 const GLIDE: f64 = 0.35;
+/// A swipe on a touch screen is a drag this quick and this long (in
+/// screen points), mostly along one axis; a slower one pans.
+const FLICK_SECS: f64 = 0.35;
+const FLICK_MIN: f32 = 40.0;
 
 pub struct TreeView {
     mode: usize,
@@ -95,6 +99,35 @@ pub struct TreeView {
     /// as shown, so the next layout can glide from there.
     shown: HashMap<String, Vec2>,
     glide: Option<Glide>,
+    /// The drag under way, which may turn out to be a swipe.
+    flick: Option<Flick>,
+}
+
+/// A drag that may be a swipe: where and when it began, the pan before
+/// it, where the finger is now, and whether it's a finger at all.
+struct Flick {
+    origin: Pos2,
+    start: f64,
+    pan: Vec2,
+    last: Pos2,
+    touch: bool,
+}
+
+/// The arrow key a swipe stands for: the chart follows the finger, so
+/// swiping left brings in what's to the right, like →.
+fn flick_key(moved: Vec2, secs: f64) -> Option<egui::Key> {
+    use egui::Key;
+    let (ax, ay) = (moved.x.abs(), moved.y.abs());
+    if secs > FLICK_SECS || ax.max(ay) < FLICK_MIN {
+        return None;
+    }
+    if ax >= 2.0 * ay {
+        Some(if moved.x < 0.0 { Key::ArrowRight } else { Key::ArrowLeft })
+    } else if ay >= 2.0 * ax {
+        Some(if moved.y < 0.0 { Key::ArrowDown } else { Key::ArrowUp })
+    } else {
+        None
+    }
 }
 
 /// Boxes moving from the old layout to a new one.
@@ -165,7 +198,7 @@ struct Step {
 
 impl Default for TreeView {
     fn default() -> Self {
-        Self { mode: 0, gens_idx: 1, pan: Vec2::ZERO, zoom: 1.0, fit_pending: true, last_bounds: None, last_key: None, sideways: true, boxes: Vec::new(), stepped: None, trail: Vec::new(), siblings: None, partner: None, shown: HashMap::new(), glide: None }
+        Self { mode: 0, gens_idx: 1, pan: Vec2::ZERO, zoom: 1.0, fit_pending: true, last_bounds: None, last_key: None, sideways: true, boxes: Vec::new(), stepped: None, trail: Vec::new(), siblings: None, partner: None, shown: HashMap::new(), glide: None, flick: None }
     }
 }
 
@@ -435,6 +468,24 @@ impl TreeView {
     fn handle_input(&mut self, ui: &Ui, rect: Rect, resp: &egui::Response) {
         if resp.dragged() {
             self.pan += resp.drag_delta();
+            let (origin, start, at, touch) = ui.input(|i| (i.pointer.press_origin(), i.pointer.press_start_time(), i.pointer.interact_pos(), i.any_touches()));
+            if self.flick.is_none()
+                && let (Some(origin), Some(start)) = (origin, start)
+            {
+                self.flick = Some(Flick { origin, start, pan: self.pan - resp.drag_delta(), last: origin, touch: false });
+            }
+            if let Some(f) = self.flick.as_mut() {
+                f.last = at.unwrap_or(f.last);
+                f.touch |= touch;
+            }
+        }
+        if resp.drag_stopped()
+            && let Some(f) = self.flick.take()
+        {
+            self.swipe(ui, f);
+        }
+        if !resp.dragged() {
+            self.flick = None;
         }
         if !resp.contains_pointer() {
             return;
@@ -585,6 +636,16 @@ impl TreeView {
         let at = screen(&to).or_else(|| screen(root)).filter(|p| rect.shrink(20.0).contains(rect.min + *p)).unwrap_or(rect.size() / 2.0);
         self.record(Step { to: to.clone(), from: root.to_string(), dir, mode: (self.mode, self.sideways), at: Some(at) }, back);
         actions.push(Action::Select(to));
+    }
+
+    /// A quick swipe of a finger is an arrow key (see [`flick_key`]): the
+    /// drag's pan is undone and the key pressed, for [`Self::arrow_keys`].
+    /// Only for touch: a mouse drag always pans.
+    fn swipe(&mut self, ui: &Ui, f: Flick) {
+        let now = ui.input(|i| i.time);
+        let Some(key) = f.touch.then(|| flick_key(f.last - f.origin, now - f.start)).flatten() else { return };
+        self.pan = f.pan;
+        ui.ctx().input_mut(|i| i.events.push(egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }));
     }
 
     /// Changes zoom keeping the world point under `anchor` (canvas-relative) fixed.
@@ -1574,6 +1635,19 @@ mod tests {
         assert_eq!(step_target(&doc, &boxes, "I1", UP, true, true, None).as_deref(), Some(STUB));
         // Down the page, the Ancestors chart's partner key is →.
         assert_eq!(step_target(&doc, &[], "I1", RIGHT, false, false, None).as_deref(), Some("I4"));
+    }
+
+    #[test]
+    fn a_quick_swipe_is_the_arrow_it_pulls_into_view() {
+        use egui::Key;
+        assert_eq!(flick_key(vec2(-120.0, 10.0), 0.2), Some(Key::ArrowRight));
+        assert_eq!(flick_key(vec2(120.0, -10.0), 0.2), Some(Key::ArrowLeft));
+        assert_eq!(flick_key(vec2(5.0, -90.0), 0.2), Some(Key::ArrowDown));
+        assert_eq!(flick_key(vec2(0.0, 90.0), 0.2), Some(Key::ArrowUp));
+        // Too slow, too short, or slantwise: a pan.
+        assert_eq!(flick_key(vec2(-120.0, 0.0), 0.8), None);
+        assert_eq!(flick_key(vec2(-20.0, 0.0), 0.1), None);
+        assert_eq!(flick_key(vec2(-80.0, 70.0), 0.2), None);
     }
 
     #[test]
