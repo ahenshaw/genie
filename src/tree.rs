@@ -103,12 +103,11 @@ pub struct TreeView {
     flick: Option<Flick>,
 }
 
-/// A drag that may be a swipe: where and when it began, the pan before
-/// it, where the finger is now, and whether it's a finger at all.
+/// A drag that may be a swipe: where and when it began, where the
+/// finger is now, and whether it's a finger at all.
 struct Flick {
     origin: Pos2,
     start: f64,
-    pan: Vec2,
     last: Pos2,
     touch: bool,
 }
@@ -487,7 +486,7 @@ impl TreeView {
             if self.flick.is_none()
                 && let (Some(origin), Some(start)) = (origin, start)
             {
-                self.flick = Some(Flick { origin, start, pan: self.pan - resp.drag_delta(), last: origin, touch: false });
+                self.flick = Some(Flick { origin, start, last: origin, touch: false });
             }
             if let Some(f) = self.flick.as_mut() {
                 f.last = at.unwrap_or(f.last);
@@ -529,8 +528,10 @@ impl TreeView {
     /// After a new layout: everyone who was on screen glides from there.
     fn start_glide(&mut self, now: f64) {
         let new = self.places();
-        let from: HashMap<String, Vec2> = new.iter().filter_map(|(x, to)| Some((x.clone(), *self.shown.get(x)? - *to))).filter(|(_, d)| d.length() > 0.5).collect();
-        let animate = !self.shown.is_empty() && !from.is_empty();
+        // Everyone already in view is in it, those staying put too, so
+        // they aren't taken for newcomers and faded in.
+        let from: HashMap<String, Vec2> = new.iter().filter_map(|(x, to)| Some((x.clone(), *self.shown.get(x)? - *to))).collect();
+        let animate = from.values().any(|d| d.length() > 0.5);
         self.glide = animate.then_some(Glide { start: now, from });
     }
 
@@ -653,13 +654,13 @@ impl TreeView {
         actions.push(Action::Select(to));
     }
 
-    /// A quick swipe of a finger is an arrow key (see [`flick_key`]): the
-    /// drag's pan is undone and the key pressed, for [`Self::arrow_keys`].
-    /// Only for touch: a mouse drag always pans.
+    /// A quick swipe of a finger is an arrow key (see [`flick_key`]),
+    /// pressed for [`Self::arrow_keys`]. The chart stays where the finger
+    /// left it, and glides on from there. Only for touch: a mouse drag
+    /// always pans.
     fn swipe(&mut self, ui: &Ui, f: Flick) {
         let now = ui.input(|i| i.time);
         let Some(key) = f.touch.then(|| flick_key(f.last - f.origin, now - f.start)).flatten() else { return };
-        self.pan = f.pan;
         ui.ctx().input_mut(|i| i.events.push(egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }));
     }
 
