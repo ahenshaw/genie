@@ -15,6 +15,12 @@ pub struct Item {
 /// Newest first.
 pub const NEWS: &[Item] = &[
     Item {
+        id: 6,
+        date: "12 December 2026",
+        title: "Add photos in the browser, and paste them",
+        body: "On genie.henshaw.us, editors can now add photos and documents: choose someone, then Add on their Documents & photos card. On a phone or tablet that offers your photo library or the camera. Genie uploads it and syncs, so everyone sees it, and a person's first photo becomes their profile picture. You can also paste a copied image with Ctrl+V, in the browser or the desktop app, and it goes to whoever is selected.",
+    },
+    Item {
         id: 5,
         date: "11 December 2026",
         title: "Swipe to walk the tree on a phone or tablet",

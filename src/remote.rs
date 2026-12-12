@@ -227,6 +227,13 @@ enum Payload<'a> {
     None,
     Json(serde_json::Value),
     File(&'a Path),
+    Bytes(Vec<u8>),
+}
+
+/// What a request in the background sends.
+enum Body {
+    Json(serde_json::Value),
+    Bytes(Vec<u8>),
 }
 
 struct Reply {
@@ -296,6 +303,10 @@ impl Client {
                 let req = if m == "POST" { agent.post(&url) } else { agent.put(&url) };
                 req.header("Authorization", &auth).header("Content-Type", "application/octet-stream").send(file)
             }
+            (m, Payload::Bytes(b)) => {
+                let req = if m == "POST" { agent.post(&url) } else { agent.put(&url) };
+                req.header("Authorization", &auth).header("Content-Type", "application/octet-stream").send(&b[..])
+            }
             (m, Payload::None) => {
                 let req = if m == "POST" { agent.post(&url) } else { agent.put(&url) };
                 req.header("Authorization", &auth).send_empty()
@@ -358,11 +369,15 @@ fn changes_path(since: Option<i64>, xref: Option<&str>) -> String {
 /// Sends a request and hands the reply to `done` later, without holding up
 /// the UI: on a thread on the desktop, with `fetch` in the browser (which
 /// sends the session cookie, and the header the server wants with it).
-fn fetch(ctx: &egui::Context, client: Client, method: &'static str, path: String, body: Option<serde_json::Value>, done: impl FnOnce(Result<Reply, String>) + Send + 'static) {
+fn fetch(ctx: &egui::Context, client: Client, method: &'static str, path: String, body: Option<Body>, done: impl FnOnce(Result<Reply, String>) + Send + 'static) {
     let ctx = ctx.clone();
     #[cfg(not(target_arch = "wasm32"))]
     std::thread::spawn(move || {
-        let payload = body.map(Payload::Json).unwrap_or(Payload::None);
+        let payload = match body {
+            Some(Body::Json(v)) => Payload::Json(v),
+            Some(Body::Bytes(b)) => Payload::Bytes(b),
+            None => Payload::None,
+        };
         done(client.send(method, &path, payload, None));
         ctx.request_repaint();
     });
@@ -378,9 +393,16 @@ fn fetch(ctx: &egui::Context, client: Client, method: &'static str, path: String
         req.method = method;
         req.credentials = ehttp::Credentials::SameOrigin;
         req.headers.insert("X-Genie", "1");
-        if let Some(b) = body {
-            req.body = b.to_string().into_bytes();
-            req.headers.insert("Content-Type", "application/json");
+        match body {
+            Some(Body::Json(v)) => {
+                req.body = v.to_string().into_bytes();
+                req.headers.insert("Content-Type", "application/json");
+            }
+            Some(Body::Bytes(b)) => {
+                req.body = b;
+                req.headers.insert("Content-Type", "application/octet-stream");
+            }
+            None => {}
         }
         ehttp::fetch(req, move |r| {
             let reply = match r {
@@ -503,6 +525,9 @@ pub enum Event {
     WebSaved { revision: i64, merged: bool, renamed: usize, gedcom: Option<String> },
     /// The browser: the documents it may show, as (path, sha256).
     WebMedia(Vec<(String, String)>),
+    /// The browser: a file went up, to be added to the tree as a document
+    /// of `to` (or of no one). `Ok((path, sha256))`, with the path the server gave it.
+    WebUploaded { name: String, to: Option<String>, result: Result<(String, String), String> },
     /// Signed out everywhere.
     SignedOut,
     /// Rows of the edit report; `more` when there are older ones to page to.
@@ -609,7 +634,7 @@ impl Remote {
             self.busy = busy;
         }
         let tx = self.tx.clone();
-        fetch(ctx, self.client(), method, path, body, move |r| {
+        fetch(ctx, self.client(), method, path, body.map(Body::Json), move |r| {
             let _ = tx.send(to_event(r));
         });
     }
@@ -701,6 +726,17 @@ impl Remote {
             Ok(rows) => Event::News(rows),
             Err(e) if e == SIGNED_OUT => Event::Failed(e),
             Err(_) => Event::News(Vec::new()),
+        });
+    }
+
+    /// The browser: sends a new document's file, to be stored at `path` or
+    /// at a free name beside it.
+    pub fn upload_web(&mut self, ctx: &egui::Context, path: &str, bytes: Vec<u8>, name: String, to: Option<String>) {
+        let tx = self.tx.clone();
+        let url = format!("/api/media?path={}&fresh=true", url_escape(path));
+        fetch(ctx, self.client(), "PUT", url, Some(Body::Bytes(bytes)), move |r| {
+            let result = success(r).and_then(|r| r.json::<MediaFile>()).map(|m| (m.path, m.sha256));
+            let _ = tx.send(Event::WebUploaded { name, to, result });
         });
     }
 
@@ -846,7 +882,7 @@ pub fn sign_in_web(ctx: &egui::Context, server: &str, username: &str, password: 
     let (tx, rx) = channel();
     let body = serde_json::json!({"username": username.trim(), "password": password, "cookie": true});
     let server_owned = server.to_string();
-    fetch(ctx, Client::new(server, ""), "POST", "/api/login".into(), Some(body), move |r| {
+    fetch(ctx, Client::new(server, ""), "POST", "/api/login".into(), Some(Body::Json(body)), move |r| {
         let answer = success(r).and_then(|r| r.json::<Session>()).map(|s| Remote::new_web(&server_owned, s.user));
         let _ = tx.send(answer);
     });

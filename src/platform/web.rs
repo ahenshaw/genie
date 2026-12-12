@@ -37,6 +37,12 @@ pub fn set_hosted_media(files: Vec<(String, String)>) {
     HOSTED.set(files.into_iter().collect());
 }
 
+/// A document just uploaded, known before the next manifest comes.
+pub fn add_hosted_media(path: &str, sha: &str) {
+    FILES.with_borrow_mut(|f| f.insert(format!("/{path}")));
+    HOSTED.with_borrow_mut(|h| h.insert(path.to_string(), sha.to_string()));
+}
+
 fn hosted_sha(p: &Path) -> Option<String> {
     let path = path_string(p);
     HOSTED.with_borrow(|h| h.get(path.trim_start_matches('/')).cloned())
@@ -298,4 +304,116 @@ impl Server {
     pub fn poll(&mut self) -> Option<ServerEvent> {
         self.rx.try_recv().ok()
     }
+}
+
+// ---- new documents: picked, pasted or dropped files ------------------------------------------
+
+/// Largest file the browser will send.
+const MAX_UPLOAD: f64 = 200.0 * 1024.0 * 1024.0;
+
+thread_local! {
+    /// Files read and waiting for the app, or the reason one couldn't be.
+    static UPLOADS: RefCell<Vec<Result<super::Upload, String>>> = const { RefCell::new(Vec::new()) };
+    /// The page's file input, made on first use.
+    static PICKER: RefCell<Option<web_sys::HtmlInputElement>> = const { RefCell::new(None) };
+}
+
+/// Reads browser files into [`UPLOADS`], in the background.
+fn read_files(ctx: &egui::Context, files: Vec<web_sys::File>, to: impl Fn() -> super::UploadTo, rename_pasted: bool) {
+    for file in files {
+        let mut name = file.name().replace(['/', '\\'], "_");
+        // A copied image comes as `image.png`.
+        if rename_pasted && name.rsplit_once('.').is_some_and(|(stem, _)| stem == "image") {
+            name = name.replacen("image", "Pasted photo", 1);
+        }
+        if name.trim().is_empty() {
+            name = "Document".into();
+        }
+        if file.size() > MAX_UPLOAD {
+            UPLOADS.with_borrow_mut(|u| u.push(Err(format!("{name} is larger than {} MB.", MAX_UPLOAD as u64 / 1024 / 1024))));
+            continue;
+        }
+        let (ctx, to) = (ctx.clone(), to());
+        wasm_bindgen_futures::spawn_local(async move {
+            let read = wasm_bindgen_futures::JsFuture::from(file.array_buffer()).await;
+            let entry = match read {
+                Ok(buf) => Ok(super::Upload { name, bytes: js_sys::Uint8Array::new(&buf).to_vec(), to }),
+                Err(_) => Err(format!("Couldn't read {name}.")),
+            };
+            UPLOADS.with_borrow_mut(|u| u.push(entry));
+            ctx.request_repaint();
+        });
+    }
+}
+
+fn file_list(list: Option<web_sys::FileList>) -> Vec<web_sys::File> {
+    let Some(list) = list else { return Vec::new() };
+    (0..list.length()).filter_map(|i| list.get(i)).collect()
+}
+
+/// Opens the browser's file picker (on a phone or tablet: photos, camera
+/// or files) for new documents of `to`.
+pub fn pick_uploads(ctx: &egui::Context, to: Option<String>) {
+    let Some(document) = web_sys::window().and_then(|w| w.document()) else { return };
+    let input = PICKER.with_borrow_mut(|p| {
+        if p.is_none() {
+            let input = document.create_element("input").ok()?.dyn_into::<web_sys::HtmlInputElement>().ok()?;
+            input.set_type("file");
+            input.set_multiple(true);
+            let _ = input.set_attribute("style", "display:none");
+            document.body()?.append_child(&input).ok()?;
+            *p = Some(input);
+        }
+        p.clone()
+    });
+    let Some(input) = input else { return };
+    let (ctx, reader) = (ctx.clone(), input.clone());
+    let changed = Closure::<dyn FnMut(web_sys::Event)>::new(move |_: web_sys::Event| {
+        let to = to.clone();
+        read_files(&ctx, file_list(reader.files()), move || super::UploadTo::Person(to.clone()), false);
+        // So picking the same file again is a change too.
+        reader.set_value("");
+    });
+    input.set_onchange(Some(changed.as_ref().unchecked_ref()));
+    changed.forget();
+    input.click();
+}
+
+/// Takes the files dropped on the page this frame, to add to whoever is selected.
+pub fn queue_dropped(ctx: &egui::Context) {
+    let files: Vec<web_sys::File> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.web_file().cloned()).collect());
+    read_files(ctx, files, || super::UploadTo::Selected, false);
+}
+
+/// Files read since the last call, or why one couldn't be.
+pub fn take_uploads() -> Vec<Result<super::Upload, String>> {
+    UPLOADS.take()
+}
+
+/// Listens for files pasted on the page (a copied image, say), to add to
+/// whoever is selected. Pasted text is left to egui.
+pub fn install_paste(ctx: &egui::Context) {
+    let Some(window) = web_sys::window() else { return };
+    let ctx = ctx.clone();
+    let pasted = Closure::<dyn FnMut(web_sys::ClipboardEvent)>::new(move |e: web_sys::ClipboardEvent| {
+        // Typing in a text field (egui's hidden input has the focus): that's
+        // its paste, even if the clipboard has an image too, as a spreadsheet's does.
+        let typing = web_sys::window().and_then(|w| w.document()).and_then(|d| d.active_element()).is_some_and(|el| el.tag_name().eq_ignore_ascii_case("input"));
+        let files = file_list(e.clipboard_data().and_then(|d| d.files()));
+        if typing || files.is_empty() {
+            return;
+        }
+        e.prevent_default();
+        e.stop_immediate_propagation();
+        read_files(&ctx, files, || super::UploadTo::Selected, true);
+    });
+    // Capture phase on the window: before eframe's own paste handler.
+    let _ = window.add_event_listener_with_callback_and_bool("paste", pasted.as_ref().unchecked_ref(), true);
+    pasted.forget();
+}
+
+/// The desktop reads the clipboard itself; the browser gets pasted files
+/// through [`install_paste`].
+pub fn pasted_files() -> Result<Vec<PathBuf>, String> {
+    Ok(Vec::new())
 }

@@ -113,6 +113,10 @@ fn hex(bytes: &[u8]) -> String {
 pub struct UploadQuery {
     /// The tree's `FILE` path for it.
     path: String,
+    /// A new document: if another file already has `path`, store it under a
+    /// free name beside it (`name (2).jpg`) rather than replace that one.
+    #[serde(default)]
+    fresh: bool,
 }
 
 async fn record_file(pool: &sqlx::MySqlPool, path: &str, sha: &str, size: u64, user: i32) -> ApiResult<()> {
@@ -134,8 +138,46 @@ pub async fn upload(AxState(st): AxState<State>, user: CurrentUser, Query(q): Qu
     user.require(Role::Editor)?;
     let path = genie_core::bundle::safe_relative(&q.path).ok_or_else(|| ApiError::bad_request("Documents need a relative path inside the tree's folder."))?;
     let (sha, size) = store_stream(&st.config.media_dir, body, MAX_FILE).await?;
-    record_file(&st.pool, &path, &sha, size, user.id).await?;
+    let path = if q.fresh {
+        record_fresh(&st.pool, &path, &sha, size, user.id).await?
+    } else {
+        record_file(&st.pool, &path, &sha, size, user.id).await?;
+        path
+    };
     Ok(Json(MediaFile { path, sha256: sha, size: size as i64 }))
+}
+
+/// Records a new document at `path`, or at the first free `stem (n).ext`
+/// beside it; the same content already at one of those is reused.
+/// Returns the path it's at.
+async fn record_fresh(pool: &sqlx::MySqlPool, path: &str, sha: &str, size: u64, user: i32) -> ApiResult<String> {
+    let (stem, ext) = match path.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() && !s.ends_with('/') && !e.contains('/') => (s, format!(".{e}")),
+        _ => (path, String::new()),
+    };
+    for n in 1..1000 {
+        let candidate = if n == 1 { path.to_string() } else { format!("{stem} ({n}){ext}") };
+        let existing: Option<(String,)> = sqlx::query_as("SELECT sha256 FROM media WHERE path = ?").bind(&candidate).fetch_optional(pool).await?;
+        match existing {
+            Some((s,)) if s == sha => return Ok(candidate),
+            Some(_) => continue,
+            None => {}
+        }
+        let inserted = sqlx::query("INSERT INTO media (path, sha256, size, uploaded_by) VALUES (?, ?, ?, ?)")
+            .bind(&candidate)
+            .bind(sha)
+            .bind(size as i64)
+            .bind(user)
+            .execute(pool)
+            .await;
+        match inserted {
+            Ok(_) => return Ok(candidate),
+            // Someone else took it a moment ago.
+            Err(sqlx::Error::Database(e)) if e.is_unique_violation() => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(ApiError::new(StatusCode::CONFLICT, "There are too many files with that name."))
 }
 
 #[derive(Deserialize)]

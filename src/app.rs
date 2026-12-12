@@ -209,6 +209,14 @@ pub struct GenieApp {
     remote: Option<Remote>,
     remote_ui: RemoteUi,
     remote_requests: Vec<Request>,
+    /// In the browser: new documents' files still going up.
+    uploading: usize,
+    /// In the browser: sync once they're all up, so they can be seen.
+    sync_after_upload: bool,
+    /// When the clipboard was last pasted from, so one Ctrl+V adds once.
+    last_paste: f64,
+    /// V was seen going down (so it wasn't Ctrl+V; see `paste`).
+    v_down: bool,
     /// Filled in on the sign-in form next time.
     last_server: String,
     last_username: String,
@@ -261,6 +269,10 @@ impl GenieApp {
             remote: None,
             remote_ui: RemoteUi::default(),
             remote_requests: Vec::new(),
+            uploading: 0,
+            sync_after_upload: false,
+            last_paste: f64::NEG_INFINITY,
+            v_down: false,
             last_server: String::new(),
             last_username: String::new(),
             before_connect: None,
@@ -305,6 +317,7 @@ impl GenieApp {
         // Reopen whatever file was open when Genie last quit, unless one was
         // named on the command line or the file has since gone away.
         platform::install_loaders(&cc.egui_ctx);
+        platform::install_paste(&cc.egui_ctx);
         if platform::WEB {
             // A Genie server with accounts, or `genie --serve`? Ask it.
             app.server_load = Some(Ok(()));
@@ -610,6 +623,98 @@ impl GenieApp {
         Toast::new(format!("Added {n} document{}{to}", if n == 1 { "" } else { "s" })).tone(BadgeTone::Ok).show(ctx);
         if let [one] = created.as_slice() {
             self.media_ui.edit(doc, one);
+        }
+    }
+
+    /// Who a pasted or dropped file goes to: the selected person, or no one
+    /// in the Media section.
+    fn paste_target(&self) -> Option<String> {
+        if self.tab == TAB_MEDIA { None } else { self.selected.clone() }
+    }
+
+    /// The desktop: Ctrl+V, when no text field has the keyboard, adds the
+    /// copied image or files as documents. egui reports Ctrl+V only when the
+    /// clipboard has text, and never V going down with Ctrl; but it does
+    /// report V coming up, so a V let go that wasn't seen going down was Ctrl+V
+    /// (Ctrl may be let go first).
+    fn paste(&mut self, ctx: &egui::Context) {
+        if platform::WEB {
+            return;
+        }
+        let mut asked = false;
+        let now = ctx.input(|i| {
+            for e in &i.events {
+                match e {
+                    egui::Event::Paste(_) => asked = true,
+                    egui::Event::Key { key: egui::Key::V, pressed: true, .. } => self.v_down = true,
+                    egui::Event::Key { key: egui::Key::V, pressed: false, .. } => asked |= !std::mem::take(&mut self.v_down),
+                    _ => {}
+                }
+            }
+            i.time
+        });
+        if self.doc.is_none() || ctx.egui_wants_keyboard_input() {
+            return;
+        }
+        if !asked || now - self.last_paste < 1.0 {
+            return;
+        }
+        self.last_paste = now;
+        match platform::pasted_files() {
+            Ok(files) if !files.is_empty() => {
+                if self.read_only() {
+                    self.explain_read_only(ctx);
+                } else {
+                    let person = self.paste_target();
+                    self.actions.push(Action::AddMedia { person, files });
+                }
+            }
+            Ok(_) => {
+                Toast::new("Nothing to paste").description("Copy a photo or a file first, then select someone and press Ctrl+V.").show(ctx);
+            }
+            Err(e) => {
+                Toast::new("Couldn't read the clipboard").tone(BadgeTone::Danger).description(e).show(ctx);
+            }
+        }
+    }
+
+    /// The browser: sends files picked, pasted or dropped to the server, to
+    /// become documents once they're up (see `WebUploaded`); then syncs.
+    fn uploads(&mut self, ctx: &egui::Context) {
+        for upload in platform::take_uploads() {
+            let up = match upload {
+                Ok(up) => up,
+                Err(e) => {
+                    Toast::new("Couldn't add that file").tone(BadgeTone::Danger).description(e).show(ctx);
+                    continue;
+                }
+            };
+            if self.doc.is_none() {
+                continue;
+            }
+            if self.remote.is_none() {
+                platform::desktop_only(ctx, "Adding files");
+                continue;
+            }
+            if self.read_only() {
+                self.explain_read_only(ctx);
+                continue;
+            }
+            let to = match up.to {
+                platform::UploadTo::Person(p) => p,
+                platform::UploadTo::Selected => self.paste_target(),
+            };
+            if let Some(r) = self.remote.as_mut() {
+                r.upload_web(ctx, &format!("media/{}", up.name), up.bytes, up.name, to);
+                self.uploading += 1;
+            }
+        }
+        if self.uploading > 0 {
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        }
+        if self.sync_after_upload && self.uploading == 0 && self.remote.as_ref().is_some_and(|r| r.busy.is_none()) {
+            self.sync_after_upload = false;
+            self.sync(ctx, HashMap::new());
         }
     }
 
@@ -921,6 +1026,23 @@ impl GenieApp {
                 remote::Event::WebMedia(files) => {
                     platform::set_hosted_media(files);
                     ctx.forget_all_images();
+                }
+                remote::Event::WebUploaded { name, to, result } => {
+                    self.uploading = self.uploading.saturating_sub(1);
+                    match result {
+                        Ok((path, sha)) => {
+                            if let Some(doc) = self.doc.as_mut() {
+                                platform::add_hosted_media(&path, &sha);
+                                add_uploaded(doc, &path, to.as_deref());
+                                self.sync_after_upload = true;
+                                let who = to.as_deref().and_then(|p| doc.person(p)).map(|p| format!(" to {}", p.display)).unwrap_or_default();
+                                Toast::new(format!("Added {name}{who}")).tone(BadgeTone::Ok).description("Syncing, so everyone can see it.").show(ctx);
+                            }
+                        }
+                        Err(e) => {
+                            Toast::new(format!("Couldn't upload {name}")).tone(BadgeTone::Danger).description(e).show(ctx);
+                        }
+                    }
                 }
                 remote::Event::SignedOut => {}
                 remote::Event::Report { rows, append, more } => self.remote_ui.report_rows(rows, append, more),
@@ -1295,6 +1417,7 @@ impl GenieApp {
                         self.media_ui.edit(doc, &m);
                     }
                 }
+                Action::PickMedia(person) if platform::WEB && self.remote.is_some() => platform::pick_uploads(ctx, person),
                 Action::PickMedia(_) | Action::AddMedia { .. } | Action::LocateMedia(_) | Action::ReplaceMediaFile(_) if platform::WEB => {
                     platform::desktop_only(ctx, "Adding and moving files");
                 }
@@ -2369,7 +2492,11 @@ impl eframe::App for GenieApp {
             self.unsaved_open = true;
         }
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
-        if self.doc.is_some() && !dropped.is_empty() {
+        if platform::WEB {
+            if self.doc.is_some() && !dropped.is_empty() {
+                platform::queue_dropped(&ctx);
+            }
+        } else if self.doc.is_some() && !dropped.is_empty() {
             let is_tree = |p: &PathBuf| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("ged")) || is_bundle(p);
             let (trees, files): (Vec<PathBuf>, Vec<PathBuf>) = dropped.into_iter().partition(is_tree);
             if let Some(path) = trees.into_iter().next() {
@@ -2380,6 +2507,8 @@ impl eframe::App for GenieApp {
                 self.actions.push(Action::AddMedia { person, files });
             }
         }
+        self.paste(&ctx);
+        self.uploads(&ctx);
         self.server_events(&ctx);
         if let Some(answer) = self.web_probe.as_ref().and_then(|rx| rx.try_recv().ok()) {
             self.web_probe = None;
@@ -2668,5 +2797,52 @@ fn citations_editor(
             None => CiteSource::New { title: String::new(), author: String::new(), publication: String::new() },
         };
         cites.push(CitationForm::new((model::GENERAL_FACT.to_string(), 0), source));
+    }
+}
+
+/// The browser: adds an uploaded file as a document of `person` (or of no
+/// one); a person's first photo that can be shown becomes their profile photo.
+fn add_uploaded(doc: &mut model::Document, path: &str, person: Option<&str>) {
+    let kind = crate::media::guess_kind(path);
+    let title = Path::new(path).file_stem().map(|s| s.to_string_lossy().replace(['_', '-'], " ")).unwrap_or_default();
+    let tree = doc.path.clone();
+    doc.mutate(|d| {
+        let m = d.create_media(path, kind, title.trim());
+        if let Some(p) = person {
+            d.attach_media(&m, p, &crate::media::MediaPlace::Whole);
+            let shown = d
+                .primary_media(p)
+                .and_then(|cur| d.media_item(&cur))
+                .and_then(|it| crate::media::resolve(tree.as_deref(), &it.file))
+                .is_some_and(|f| platform::exists(&f));
+            if kind == "photo" && !shown {
+                d.set_primary_photo(p, &m);
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_uploaded_photo_is_attached_and_becomes_the_profile_photo() {
+        let (mut doc, _) = Document::from_bytes(genie_core::SAMPLE_GED);
+        add_uploaded(&mut doc, "media/Pasted photo.png", Some("I1"));
+        let photo = doc.primary_media("I1").expect("a profile photo");
+        let item = doc.media_item(&photo).unwrap();
+        assert_eq!(item.file, "media/Pasted photo.png");
+        assert_eq!(item.display_title(), "Pasted photo");
+        // A document is attached but doesn't take over the photo.
+        add_uploaded(&mut doc, "media/letter.pdf", Some("I1"));
+        assert_eq!(doc.primary_media("I1"), Some(photo));
+        let uses = |doc: &Document| doc.media_index().values().flatten().filter(|u| u.owner == "I1").count();
+        assert_eq!(uses(&doc), 2);
+        // For no one: in the library, attached to nobody.
+        let before = doc.media_items().len();
+        add_uploaded(&mut doc, "media/scan.jpg", None);
+        assert_eq!(doc.media_items().len(), before + 1);
+        assert_eq!(uses(&doc), 2);
     }
 }

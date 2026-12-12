@@ -77,8 +77,11 @@ several people can build it together:
 
 Anyone with an account can also use the shared tree in a web browser at
 <https://genie.henshaw.us>, with nothing to install. It's the same app, with the same
-roles, sync and history, but without a copy kept on the computer. Adding documents and
-uploading a tree need the desktop app.
+roles, sync and history, but without a copy kept on the computer. Editors can add photos
+and documents there too: *Add* on someone's profile opens the browser's file picker (on a
+phone or tablet, the photo library or camera), or paste a copied image with Ctrl+V, or
+drop files on the page. The file goes up to the server and Genie syncs, so everyone sees it.
+Uploading a whole tree needs the desktop app.
 
 The server itself is described in [crates/genie-server](crates/genie-server/README.md).
 
@@ -90,7 +93,7 @@ The server itself is described in [crates/genie-server](crates/genie-server/READ
 - **Edit someone:** select them and press Ctrl+E, or click *Edit* on their profile.
 - **Walk the tree:** in the Tree section, choose *Down* or *Sideways* beside the chart buttons; Genie remembers which. Down the page, ancestors are above and descendants below; sideways, ancestors fan out to the right and descendants to the left. The arrow keys walk the family, making each person the centre person in turn. Down the page: ↑ the father (or the mother if no father is recorded), ↓ a child (the nearest shown, else the eldest), ← → a partner. Sideways the keys turn a quarter: → the father, ← a child, ↑ ↓ a partner. Hold Shift with the parent key to go to the mother instead. Brothers and sisters are behind the *siblings* box, left of the centre person (above them sideways): press ← (↑ sideways) or click it to list them in birth order, ↑ ↓ to choose, and Enter to go (← too, down the page); Esc closes it. The Ancestors chart shows no partners, so a dashed box beside the centre person (below them sideways) names the one the partner key goes to: from a father, the mother of the child you came from; "partner, 1 of 2" when there are more. Click it to go there too; the key again goes on to the next. The opposite key goes back the way you came. On a touch screen, a quick swipe does what an arrow key does, the chart following your finger: swipe left for →, up for ↓ (a slow drag pans). People glide to their new places as the tree changes, so you can follow the move.
 - **See how two people are related:** right-click someone and choose *Relationship to …*, or open the Relationship section and pick both people.
-- **Add documents and photos:** drop files onto the window to attach them to the selected person, or use *Add* on their profile. Files are copied into a `<tree name> media` folder next to the tree file. Save a new tree before adding documents.
+- **Add documents and photos:** drop files onto the window to attach them to the selected person, paste a copied image or file with Ctrl+V, or use *Add* on their profile. Files are copied into a `<tree name> media` folder next to the tree file. Save a new tree before adding documents.
 - **Add another family's file:** *Tools → Add people from a GEDCOM file…* adds everyone in another `.ged` file to the tree you have open, beside the people already there; nothing is replaced. Genie then lists the people who may be in both files, such as a spouse, so you can merge them and join the two families. Undo (Ctrl+Z) takes the whole addition back out. On a shared tree, Sync afterwards to send it.
 - **Clean up an imported tree:** *Tools → Find duplicate people…* lists people who may have been entered twice and lets you compare and merge them; *Find duplicate sources…* merges repeated sources.
 - **Get photos from WikiTree:** *Tools → Get photos from WikiTree…* asks for a WikiTree ID (for example `Henshaw-1012`), matches the WikiTree profiles around it to people in your tree, and lets you pick which photos to add. The photos are copied into the media folder and linked to each person.

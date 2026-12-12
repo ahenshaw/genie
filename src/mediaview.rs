@@ -170,7 +170,7 @@ pub fn profile_card(ui: &mut Ui, doc: &Document, xref: &str, actions: &mut Vec<A
             });
         });
         if items.is_empty() {
-            muted(ui, "Drop photos or scans onto the window to attach them, or click Add.");
+            muted(ui, "Drop photos or scans here, paste one with Ctrl+V, or click Add.");
             return;
         }
         ui.add_space(6.0);
@@ -340,7 +340,7 @@ impl MediaUi {
                 if items.is_empty() {
                     ui.label(RichText::new(glyphs::FOLDER.to_string()).size(40.0).color(p.focus));
                     ui.label(RichText::new("No documents yet").size(20.0).family(crate::fonts::semibold()));
-                    muted(ui, "Add photos, certificates and scans here, or drop them on someone's profile.");
+                    muted(ui, "Add photos, certificates and scans here, or drop or paste them on someone's profile.");
                 } else {
                     muted(ui, "Nothing matches.");
                 }

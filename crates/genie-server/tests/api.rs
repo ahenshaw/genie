@@ -285,6 +285,29 @@ async fn guests_get_only_documents_of_the_deceased() {
 }
 
 #[tokio::test]
+async fn a_fresh_upload_never_replaces_another_file() {
+    let Some(env) = Env::new().await else { return };
+    let ed = env.user("ed", "", Role::Editor).await;
+    let put = |path: &'static str, bytes: &'static [u8]| env.raw("PUT", path, &ed, bytes.to_vec());
+    let path_of = |body: Vec<u8>| serde_json::from_slice::<Value>(&body).unwrap()["path"].as_str().unwrap().to_string();
+
+    let (status, body) = put("/api/media?path=media/photo.jpg&fresh=true", b"one").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(path_of(body), "media/photo.jpg");
+    // Another file of the same name goes beside it…
+    assert_eq!(path_of(put("/api/media?path=media/photo.jpg&fresh=true", b"two").await.1), "media/photo (2).jpg");
+    assert_eq!(path_of(put("/api/media?path=media/photo.jpg&fresh=true", b"three").await.1), "media/photo (3).jpg");
+    // …the same file again is the one already there…
+    assert_eq!(path_of(put("/api/media?path=media/photo.jpg&fresh=true", b"two").await.1), "media/photo (2).jpg");
+    // …and a name without an extension works too.
+    put("/api/media?path=media/notes&fresh=true", b"a").await;
+    assert_eq!(path_of(put("/api/media?path=media/notes&fresh=true", b"b").await.1), "media/notes (2)");
+    let rows: Vec<(String, String)> = sqlx::query_as("SELECT CAST(path AS CHAR), sha256 FROM media WHERE path = 'media/photo.jpg'").fetch_all(&env.pool).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    env.done().await;
+}
+
+#[tokio::test]
 async fn a_bundle_imports_the_tree_and_its_documents() {
     let Some(env) = Env::new().await else { return };
     let admin = env.user("admin", "", Role::Admin).await;

@@ -1586,6 +1586,7 @@ dependencies = [
 name = "genie"
 version = "0.3.6"
 dependencies = [
+ "arboard",
  "axum",
  "eframe",
  "egui",
@@ -1594,6 +1595,7 @@ dependencies = [
  "ehttp",
  "genie-core",
  "image",
+ "js-sys",
  "mime_guess",
  "nodez",
  "open",
