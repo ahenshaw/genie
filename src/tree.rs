@@ -225,11 +225,31 @@ struct Canvas<'a> {
 impl TreeView {
     fn generations_picker(&mut self, ui: &mut Ui) {
         let p = Theme::current(ui.ctx()).palette;
-        ui.label(RichText::new("Generations").size(12.0).color(p.text_muted));
-        ui.add(SegmentedControl::new(&mut self.gens_idx, GENERATIONS).size(SegmentedSize::Small).id_salt("tree_gens"));
-        if self.mode == MODE_BOTH {
+        // On a phone the label goes if there's no room for it.
+        let labelled = !crate::widgets::compact(ui.ctx()) || ui.available_width() > 250.0;
+        if labelled {
+            ui.label(RichText::new("Generations").size(12.0).color(p.text_muted));
+        }
+        ui.add(SegmentedControl::new(&mut self.gens_idx, GENERATIONS).size(SegmentedSize::Small).id_salt("tree_gens")).on_hover_text("Generations shown");
+        if self.mode == MODE_BOTH && ui.available_width() > 60.0 {
             ui.label(RichText::new("each way").size(12.0).color(p.text_faint));
         }
+    }
+
+    fn orientation_picker(&mut self, ui: &mut Ui) {
+        let mut orient = usize::from(self.sideways);
+        ui.add(
+            SegmentedControl::from_segments(
+                &mut orient,
+                [
+                    Segment::text("Down").hover_text("Ancestors above, descendants below"),
+                    Segment::text("Sideways").hover_text("Ancestors to the right, descendants to the left"),
+                ],
+            )
+            .size(SegmentedSize::Small)
+            .id_salt("tree_orient"),
+        );
+        self.sideways = orient == 1;
     }
 
     pub fn show_both(&mut self) {
@@ -271,22 +291,10 @@ impl TreeView {
                 .size(SegmentedSize::Small)
                 .id_salt("tree_mode"),
             );
-            let mut orient = usize::from(self.sideways);
-            ui.add(
-                SegmentedControl::from_segments(
-                    &mut orient,
-                    [
-                        Segment::text("Down").hover_text("Ancestors above, descendants below"),
-                        Segment::text("Sideways").hover_text("Ancestors to the right, descendants to the left"),
-                    ],
-                )
-                .size(SegmentedSize::Small)
-                .id_salt("tree_orient"),
-            );
-            self.sideways = orient == 1;
-            // On a phone, generations get a row of their own below.
+            // On a phone, the orientation and generations get a row of their own below.
             let compact = crate::widgets::compact(ui.ctx());
             if !compact {
+                self.orientation_picker(ui);
                 ui.add_space(12.0);
                 self.generations_picker(ui);
             }
@@ -294,17 +302,24 @@ impl TreeView {
                 if ui.add(Button::new(format!("{}  Fit", glyphs::ZOOM_OUT)).outline().size(ButtonSize::Small)).clicked() {
                     self.fit_pending = true;
                 }
-                if ui.add(Button::new("1:1").outline().size(ButtonSize::Small)).on_hover_text("Actual size").clicked() {
+                // Each only if it fits beside the chart buttons.
+                if ui.available_width() > 48.0 && ui.add(Button::new("1:1").outline().size(ButtonSize::Small)).on_hover_text("Actual size").clicked() {
                     self.zoom_to(1.0, self.last_canvas_center(ui));
                 }
-                ui.label(RichText::new(format!("{:.0}%", self.zoom * 100.0)).size(12.0).color(p.text_muted));
+                if ui.available_width() > 48.0 {
+                    ui.label(RichText::new(format!("{:.0}%", self.zoom * 100.0)).size(12.0).color(p.text_muted));
+                }
                 if ui.available_width() > 420.0 {
                     ui.label(RichText::new("Drag to pan · Ctrl+scroll to zoom · click or arrow keys to move").size(12.0).color(p.text_faint));
                 }
             });
         });
         if crate::widgets::compact(ui.ctx()) {
-            ui.horizontal(|ui| self.generations_picker(ui));
+            ui.horizontal(|ui| {
+                self.orientation_picker(ui);
+                ui.add_space(8.0);
+                self.generations_picker(ui);
+            });
         }
         ui.add_space(8.0);
 

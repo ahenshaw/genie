@@ -1743,11 +1743,15 @@ impl GenieApp {
         egui::Panel::top("news")
             .frame(Frame::new().fill(p.bg).inner_margin(Margin { left: 12, right: 12, top: 10, bottom: 0 }))
             .show(ui, |ui| {
-                let title = match unseen.len() {
-                    1 => format!("New: {}", first.title),
-                    n => format!("New: {}, and {} more", first.title, n - 1),
+                // The callout's title wraps under its buttons, so on a
+                // phone it's kept short and the item's title leads the body.
+                let (title, body) = match (widgets::compact(ui.ctx()), unseen.len()) {
+                    (true, 1) => ("What's new".to_string(), format!("{}\n{}", first.title, first.body)),
+                    (true, n) => (format!("What's new ({n})"), format!("{}\n{}", first.title, first.body)),
+                    (false, 1) => (format!("New: {}", first.title), first.body.to_string()),
+                    (false, n) => (format!("New: {}, and {} more", first.title, n - 1), first.body.to_string()),
                 };
-                Callout::new(CalloutTone::Info).title(title).body(first.body).multiline().dismissable(&mut open).show(ui, |ui| {
+                Callout::new(CalloutTone::Info).title(title).body(body).multiline().dismissable(&mut open).show(ui, |ui| {
                     see_all = unseen.len() > 1 && ui.add(Button::new("See all").outline().size(ButtonSize::Small)).clicked();
                 });
             });
