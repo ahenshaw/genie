@@ -7,6 +7,7 @@ edition = "2024"
 # library of its own.
 [workspace]
 members = ["crates/genie-core", "crates/genie-server"]
+exclude = ["vendor/eframe"]
 
 [dependencies]
 genie-core = { path = "crates/genie-core" }
@@ -43,3 +44,8 @@ web-sys = { version = "0.3", features = ["BeforeUnloadEvent", "console", "Docume
 
 [profile.dev.package."*"]
 opt-level = 2
+
+# eframe 0.36.2 with one fix: a tap on a text field in the browser opens the
+# on-screen keyboard (see vendor/eframe/GENIE-PATCH.md).
+[patch.crates-io]
+eframe = { path = "vendor/eframe" }
